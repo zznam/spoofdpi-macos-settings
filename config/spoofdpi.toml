@@ -1,0 +1,18 @@
+[app]
+mode = "http"
+listen-addr = "127.0.0.1:8080"
+no-tui = true
+
+[dns]
+mode = "https"
+# To use your preferred DoH resolver, set https-url to its HTTPS endpoint.
+cache = true
+
+[https]
+skip = true
+
+[[rules]]
+name = "selected-domains"
+priority = 50
+match = { domains = ["selected.invalid", "*.selected.invalid"] }
+https = { split-mode = "first-byte" }
