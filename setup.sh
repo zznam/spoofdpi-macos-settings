@@ -37,6 +37,7 @@ choose_service() {
 
 managed_listener() {
   local port=$1 label=$2 pid listeners
+  [[ -n "$label" ]] || return 1
   pid=$(/bin/launchctl print "$gui/$label" 2>/dev/null | awk '$1 == "pid" && $2 == "=" {print $3}') || return 1
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
   listeners=$(/usr/sbin/lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null) || return 1
@@ -56,36 +57,6 @@ services_ready() {
     /usr/bin/curl -q --noproxy '*' --fail --silent --max-time 2 "$pac_url" | cmp -s - "$config/proxy.pac"
 }
 
-network_write() {
-  local output
-  # networksetup can report an authorization error while exiting successfully.
-  if output=$(/usr/sbin/networksetup "$@" 2>&1) && [[ -z "$output" ]]; then return 0; fi
-  printf 'Requesting administrator access to update the PAC settings.\n' >&2
-  /usr/bin/sudo -v || return 1
-  output=$(/usr/bin/sudo /usr/sbin/networksetup "$@" 2>&1) && [[ -z "$output" ]]
-}
-
-configure_network() {
-  local result
-  if network_write -setautoproxyurl "$service" "$pac_url" &&
-     network_write -setautoproxystate "$service" on &&
-     result=$(/usr/sbin/networksetup -getautoproxyurl "$service") &&
-     [[ "$result" == *"URL: $pac_url"$'\n'"Enabled: Yes"* ]]; then
-    return
-  fi
-  printf 'Could not enable the proxy. Restoring the previous PAC settings.\n' >&2
-  case "$old_url" in
-    ''|'(null)') network_write -setautoproxyurl "$service" '' || true ;;
-    *) network_write -setautoproxyurl "$service" "$old_url" || true ;;
-  esac
-  if [[ "$old_enabled" == Yes ]]; then
-    network_write -setautoproxystate "$service" on || true
-  else
-    network_write -setautoproxystate "$service" off || true
-  fi
-  die "Check the Automatic proxy configuration setting for $service in System Settings."
-}
-
 main() {
   [[ "$(uname -s)" == Darwin ]] || die "This setup requires macOS."
   [[ "$(id -u)" != 0 ]] || die "Run setup as the signed-in user."
@@ -93,7 +64,8 @@ main() {
   local config="$HOME/.config/spoofdpi" gui="gui/$(id -u)" pac_label=local.spoofdpi.pac
   local pac_url=http://127.0.0.1:18081/proxy.pac agents="$HOME/Library/LaunchAgents"
   local bundle='' script=${BASH_SOURCE[0]:-} brew proxy_label service settings old_url old_enabled
-  local key other_proxy=false attempt
+  local key other_proxy=false attempt was_installed=no was_loaded=no
+  [[ ! -L "$config" ]] || die "The config directory is a symbolic link. Inspect it before running setup."
   held_lock=''
   work=$(mktemp -d "${TMPDIR:-/tmp}/spoofdpi-setup.XXXXXXXX")
   trap 'rm -rf "$work"; if [[ -n "${held_lock:-}" ]]; then rm -f "$held_lock"; fi' EXIT
@@ -106,11 +78,12 @@ main() {
   if [[ -n "$script" && -f "$script" ]]; then bundle=$(cd "$(dirname "$script")" && pwd -P); fi
   if [[ -z "$bundle" || ! -f "$bundle/scripts/configure.py" ]]; then
     /usr/bin/curl -q --fail --silent --show-error --location --proto '=https' \
-      https://github.com/zznam/spoofdpi-macos-settings/releases/download/v1.1.0/spoofdpi-macos-settings.zip -o "$work/setup.zip"
+      https://github.com/zznam/spoofdpi-macos-settings/releases/download/v1.2.0/spoofdpi-macos-settings.zip -o "$work/setup.zip"
     /usr/bin/unzip -q "$work/setup.zip" -d "$work"
     bundle="$work/spoofdpi-macos-settings"
   fi
-  [[ -f "$bundle/scripts/configure.py" && -f "$bundle/LaunchAgents/$pac_label.plist" ]] || die "The setup bundle is incomplete."
+  [[ -f "$bundle/scripts/configure.py" && -f "$bundle/scripts/proxy_state.py" &&
+     -f "$bundle/scripts/components.py" && -f "$bundle/LaunchAgents/$pac_label.plist" ]] || die "The setup bundle is incomplete."
 
   printf 'Choose the network service for automatic proxy configuration.\n'
   choose_service
@@ -135,16 +108,28 @@ main() {
     brew=$(find_brew) || die "Homebrew installation did not complete."
   fi
   export PATH="$(dirname "$brew"):$PATH"
-  "$brew" list --versions spoofdpi >/dev/null || "$brew" install spoofdpi
   /usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' || die "Install the macOS Command Line Tools and rerun setup."
-  proxy_label=$("$brew" services info spoofdpi --json | /usr/bin/python3 -c 'import json, sys; print(json.load(sys.stdin)[0]["service_name"])')
+  if "$brew" list --versions spoofdpi >/dev/null; then
+    was_installed=yes
+    proxy_label=$("$brew" services info spoofdpi --json | /usr/bin/python3 -c 'import json, sys; print(json.load(sys.stdin)[0]["service_name"])')
+    if /bin/launchctl print "$gui/$proxy_label" >/dev/null 2>&1; then was_loaded=yes; fi
+  else
+    proxy_label=''
+  fi
   check_port 8080 "$proxy_label"
   check_port 18081 "$pac_label"
   if [[ -f "$agents/$pac_label.plist" ]] && ! cmp -s "$agents/$pac_label.plist" "$bundle/LaunchAgents/$pac_label.plist"; then
     confirm "Replace the existing PAC launch agent with the setup version?" || die "Setup cancelled."
   fi
 
+  /usr/bin/python3 "$bundle/scripts/components.py" prepare "$config" "$bundle" "$work/originals" "$was_installed" "$was_loaded"
   /usr/bin/python3 "$bundle/scripts/configure.py" "$bundle" "$config" </dev/tty
+  /usr/bin/python3 "$bundle/scripts/components.py" capture "$config" "$work/originals"
+  /usr/bin/python3 "$bundle/scripts/proxy_state.py" record "$config" "$service"
+  if [[ "$was_installed" == no ]]; then
+    "$brew" install spoofdpi
+    proxy_label=$("$brew" services info spoofdpi --json | /usr/bin/python3 -c 'import json, sys; print(json.load(sys.stdin)[0]["service_name"])')
+  fi
   mkdir -p "$agents"
   if /bin/launchctl print "$gui/$pac_label" >/dev/null 2>&1; then /bin/launchctl bootout "$gui/$pac_label"; fi
   /usr/bin/install -m 600 "$bundle/LaunchAgents/$pac_label.plist" "$agents/$pac_label.plist"
@@ -155,7 +140,8 @@ main() {
     sleep 1
   done
   services_ready || die "Local services did not become ready. Check brew services info spoofdpi and the PAC launch agent."
-  if [[ "$old_enabled" != Yes || "$old_url" != "$pac_url" ]]; then configure_network; fi
+  /usr/bin/python3 "$bundle/scripts/proxy_state.py" enable "$config" "$service"
+  rm -f "$config/.domains-retained"
   printf 'SpoofDPI is ready on %s. Rerun setup to edit the local domain list.\n' "$service"
 }
 

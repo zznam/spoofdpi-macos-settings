@@ -7,7 +7,7 @@ Route selected domains and their subdomains through a local SpoofDPI proxy. Othe
 Paste this command into Terminal while signed in as the user who will use the proxy.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/zznam/spoofdpi-macos-settings/v1.1.0/setup.sh | /bin/bash
+curl -fsSL https://raw.githubusercontent.com/zznam/spoofdpi-macos-settings/v1.2.0/setup.sh | /bin/bash
 ```
 
 From an extracted release ZIP or a local checkout, run `./setup.sh` instead. Setup installs SpoofDPI with Homebrew, starts the local proxy and PAC helper, and configures automatic proxy selection for the network service you choose. If Homebrew is missing, setup offers to install it.
@@ -29,14 +29,18 @@ An existing custom installation may have its own rules and resolver. Setup stops
 | PAC helper | Serves the generated file at `http://127.0.0.1:18081/proxy.pac` on the Mac's loopback interface. |
 | Login services | Homebrew starts SpoofDPI. The `local.spoofdpi.pac` LaunchAgent starts the PAC helper. |
 
-## Turn it off
+## Uninstall
 
-In **System Settings → Network**, open the configured service, then **Details → Proxies**. Restore its previous automatic proxy setting. To stop the background services and prevent the PAC helper from starting at the next login, run the following commands.
+Run this command in Terminal as the user who ran setup. From the extracted ZIP or a checkout, run `./uninstall.sh`.
 
 ```sh
-launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/local.spoofdpi.pac.plist"
-rm -f "$HOME/Library/LaunchAgents/local.spoofdpi.pac.plist"
-brew services stop spoofdpi
+curl -fsSL https://raw.githubusercontent.com/zznam/spoofdpi-macos-settings/v1.2.0/uninstall.sh | /bin/bash
 ```
 
-Your local domain list stays in `~/.config/spoofdpi/` for the next setup.
+Choose **Keep** (the default) to save `~/.config/spoofdpi/domains.txt` for a future setup, or **Delete** to remove it. Both choices remove the generated proxy rules and PAC file. Uninstall reports any manually edited files it leaves for you to review.
+
+Beginning with v1.2, setup saves each network service’s previous automatic proxy URL and enabled state locally before applying its settings. Rerunning setup preserves the original values. Uninstall restores and verifies those settings before stopping the local services. If you changed a proxy setting yourself later, you can keep that change. If a saved service belongs to another macOS network location, switch to that location and rerun uninstall to finish.
+
+Version 1.1 did not save the previous proxy settings. If a service still uses the local PAC and has no saved settings, uninstall asks you to enter the previous URL and enabled state, explicitly disable automatic proxy configuration, or cancel.
+
+Uninstall removes the SpoofDPI Homebrew package when v1.2 setup installed it. Previously installed packages and Homebrew itself are preserved.

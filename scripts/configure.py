@@ -85,6 +85,41 @@ def render(templates, domains):
     }
 
 
+def read_templates(bundle):
+    return {name: (bundle / "config" / name).read_text(encoding="utf-8")
+            for name in ("spoofdpi.toml", "proxy.pac", "pac_server.py")}
+
+
+def managed_files(bundle, config):
+    """Recognize generated files even if domains.txt has since been edited."""
+    templates = read_templates(bundle)
+    for name, template in templates.items():
+        path = config / name
+        if path.is_symlink() or not path.is_file():
+            continue
+        data = path.read_bytes()
+        if name == "pac_server.py":
+            matches = data == template.encode("utf-8")
+        else:
+            pattern = (rb"^var PROXY_DOMAINS = (\[.*\]);$" if name == "proxy.pac"
+                       else rb"^match = \{ domains = (\[.*\]) \}$")
+            match = re.search(pattern, data, re.MULTILINE)
+            domains = []
+            if match:
+                try:
+                    entries = json.loads(match.group(1))
+                    if not isinstance(entries, list) or not all(isinstance(n, str) for n in entries):
+                        continue
+                    domains = entries if name == "proxy.pac" else entries[::2]
+                    if parse_domains(" ".join(domains)) != domains:
+                        continue
+                except ValueError:
+                    continue
+            matches = data == render(templates, domains)[name].encode("utf-8")
+        if matches:
+            print(name)
+
+
 def save(config, files):
     with tempfile.TemporaryDirectory(prefix=".setup-", dir=config) as tmp:
         stage = Path(tmp)
@@ -112,8 +147,7 @@ def save(config, files):
 def configure(bundle, config):
     if config == bundle or bundle in config.parents:
         raise SetupError("Choose a configuration directory outside the setup bundle.")
-    templates = {name: (bundle / "config" / name).read_text(encoding="utf-8")
-                 for name in ("spoofdpi.toml", "proxy.pac", "pac_server.py")}
+    templates = read_templates(bundle)
     config.mkdir(mode=0o700, parents=True, exist_ok=True)
     config.chmod(0o700)
     with (config / ".setup.lock").open("a") as lock:
@@ -135,10 +169,13 @@ def configure(bundle, config):
 
 if __name__ == "__main__":
     os.umask(0o077)
-    if len(sys.argv) != 3:
-        sys.exit("Usage: configure.py BUNDLE_DIR CONFIG_DIR")
     try:
-        configure(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())
+        if len(sys.argv) == 4 and sys.argv[1] == "--managed-files":
+            managed_files(Path(sys.argv[2]), Path(sys.argv[3]))
+        elif len(sys.argv) == 3:
+            configure(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())
+        else:
+            sys.exit("Usage: configure.py [--managed-files] BUNDLE_DIR CONFIG_DIR")
     except (SetupError, OSError) as error:
         sys.exit(str(error))
     except (EOFError, KeyboardInterrupt):
