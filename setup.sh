@@ -78,12 +78,16 @@ main() {
   if [[ -n "$script" && -f "$script" ]]; then bundle=$(cd "$(dirname "$script")" && pwd -P); fi
   if [[ -z "$bundle" || ! -f "$bundle/scripts/configure.py" ]]; then
     /usr/bin/curl -q --fail --silent --show-error --location --proto '=https' \
-      https://github.com/zznam/spoofdpi-macos-settings/releases/download/v1.3.0/spoofdpi-macos-settings.zip -o "$work/setup.zip"
+      https://github.com/zznam/spoofdpi-macos-settings/releases/download/v1.4.0/spoofdpi-macos-settings.zip -o "$work/setup.zip"
     /usr/bin/unzip -q "$work/setup.zip" -d "$work"
     bundle="$work/spoofdpi-macos-settings"
   fi
   [[ -f "$bundle/scripts/configure.py" && -f "$bundle/scripts/proxy_state.py" &&
      -f "$bundle/scripts/components.py" && -f "$bundle/LaunchAgents/$pac_label.plist" ]] || die "The setup bundle is incomplete."
+
+  if [[ -e "$config/.domain-edit-pending" || -L "$config/.domain-edit-pending" ]]; then
+    /usr/bin/python3 -EsB "$bundle/scripts/edit_domains.py" --recover
+  fi
 
   printf 'Choose the network service for automatic proxy configuration.\n'
   choose_service
@@ -91,7 +95,10 @@ main() {
   old_url=$(printf '%s\n' "$settings" | sed -n 's/^URL: //p')
   old_enabled=$(printf '%s\n' "$settings" | sed -n 's/^Enabled: //p')
   [[ "$old_enabled" == Yes || "$old_enabled" == No ]] || die "Could not read the current PAC settings for $service."
-  if [[ -n "$old_url" && "$old_url" != '(null)' && "$old_url" != "$pac_url" ]]; then other_proxy=true; fi
+  case "$old_url" in
+    ''|'(null)'|"$pac_url"|http://127.0.0.1:18081/) ;;
+    *) other_proxy=true ;;
+  esac
   for key in -getwebproxy -getsecurewebproxy -getsocksfirewallproxy -getproxyautodiscovery; do
     settings=$(/usr/sbin/networksetup "$key" "$service")
     if [[ "$settings" == *'Enabled: Yes'* || "$settings" == *'Auto Proxy Discovery: On'* ]]; then other_proxy=true; fi
@@ -142,7 +149,7 @@ main() {
   services_ready || die "Local services did not become ready. Check brew services info spoofdpi and the PAC launch agent."
   /usr/bin/python3 "$bundle/scripts/proxy_state.py" enable "$config" "$service"
   rm -f "$config/.domains-retained"
-  printf 'SpoofDPI is ready on %s. Rerun setup to edit the local domain list.\n' "$service"
+  printf 'SpoofDPI is ready on %s. Use the domain editor to add or remove domains.\n' "$service"
 }
 
 main "$@" </dev/tty

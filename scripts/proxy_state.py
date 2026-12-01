@@ -37,12 +37,21 @@ def get_pac(service):
     return {"url": "" if url == "(null)" else url, "enabled": enabled == "Yes"}
 
 
-def service_names():
+def local_url(url):
+    return isinstance(url, str) and bool(re.fullmatch(
+        r"(?i:http://(?:127\.0\.0\.1|localhost)):18081(?:/|/proxy\.pac)?", url))
+
+
+def using_local(settings):
+    return settings["enabled"] and local_url(settings["url"])
+
+
+def service_names(enabled_only=False):
     result = command([NETWORKSETUP, "-listallnetworkservices"])
     lines = result.stdout.splitlines()
     if result.returncode or not lines or "asterisk" not in lines[0].lower():
         raise RestoreError("Could not list macOS network services.")
-    return [line.lstrip("*") for line in lines[1:] if line]
+    return [line.lstrip("*") for line in lines[1:] if line and not (enabled_only and line.startswith("*"))]
 
 
 def service_ids():
@@ -118,7 +127,7 @@ def record(path, service):
     if existing is None:
         before = get_pac(service)
         entries[key] = {"service": service, "id": ids.get(service),
-                        "before": None if before == LOCAL else before}
+                        "before": None if using_local(before) else before}
     else:
         existing["service"] = service
         # A setup following an interrupted uninstall starts a new restore attempt.
@@ -147,7 +156,7 @@ def legacy_target(service):
             url = getpass.getpass("Previous PAC URL (hidden): ").strip()
         except getpass.GetPassWarning:
             raise RestoreError("Cannot hide the previous PAC URL. Retry in a foreground Terminal.") from None
-    if not url or url == LOCAL_URL or re.search(r"[\x00-\x1f\x7f]", url):
+    if not url or local_url(url) or re.search(r"[\x00-\x1f\x7f]", url):
         raise RestoreError("Enter a previous PAC URL, or choose disable to clear it.")
     enabled = choice("Was that proxy enabled? [y/n]: ", "", {"y", "n"})
     return {"url": url, "enabled": enabled == "y"}
@@ -247,7 +256,7 @@ def restore(path):
         entry["service"] = service
         tracked.add(service)
     for service, settings in current.items():
-        if settings == LOCAL and service not in tracked:
+        if using_local(settings) and service not in tracked:
             entries[ids.get(service) or service] = {"service": service, "id": ids.get(service), "before": None}
     save(path, entries)
 
@@ -261,8 +270,8 @@ def restore(path):
             # A failed URL write can leave the restored URL switched on until
             # the second write. A saved target identifies this retry state.
             in_progress = "target" in entry and now["url"] == target["url"]
-            if now != LOCAL and not in_progress:
-                if now["url"] != LOCAL_URL:
+            if not using_local(now) and not in_progress:
+                if not local_url(now["url"]):
                     answer = choice("Proxy settings for " + service + " changed. "
                                     "[k]eep current, [r]estore previous, or [c]ancel [k]: ",
                                     "k", {"k", "r", "c"})
@@ -285,7 +294,7 @@ def restore(path):
             apply_setting(service, target)
         del entries[key]
         save(path, entries)
-    if any(get_pac(name) == LOCAL for name in service_names()):
+    if any(using_local(get_pac(name)) for name in service_names()):
         raise RestoreError("A network service still references the local PAC. Retry before removing services.")
     for key in unavailable:
         name = entries[key]["service"]

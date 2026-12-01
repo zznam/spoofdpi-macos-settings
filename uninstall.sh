@@ -62,13 +62,17 @@ main() {
   if [[ -n "$script" && -f "$script" ]]; then bundle=$(cd "$(dirname "$script")" && pwd -P); fi
   if [[ -z "$bundle" || ! -f "$bundle/scripts/proxy_state.py" ]]; then
     /usr/bin/curl -q --fail --silent --show-error --location --proto '=https' \
-      https://github.com/zznam/spoofdpi-macos-settings/releases/download/v1.3.0/spoofdpi-macos-settings.zip -o "$work/setup.zip"
+      https://github.com/zznam/spoofdpi-macos-settings/releases/download/v1.4.0/spoofdpi-macos-settings.zip -o "$work/setup.zip"
     /usr/bin/unzip -q "$work/setup.zip" -d "$work"
     bundle="$work/spoofdpi-macos-settings"
   fi
   local components="$bundle/scripts/components.py"
   [[ -f "$components" && -f "$bundle/scripts/configure.py" && -f "$bundle/scripts/proxy_state.py" ]] ||
     die 'The uninstall bundle is incomplete.'
+
+  if [[ -e "$config/.domain-edit-pending" || -L "$config/.domain-edit-pending" ]]; then
+    /usr/bin/python3 -EsB "$bundle/scripts/edit_domains.py" --recover
+  fi
 
   recognized=$(/usr/bin/python3 -B "$bundle/scripts/configure.py" --managed-files "$bundle" "$config")
   recognized=$'\n'"$recognized"$'\n'
