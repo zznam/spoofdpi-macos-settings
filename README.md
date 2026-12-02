@@ -7,7 +7,7 @@ Route selected domains and their subdomains through a local SpoofDPI proxy. Othe
 Paste this command into Terminal while signed in as the user who will use the proxy.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/zznam/spoofdpi-macos-settings/v1.4.0/setup.sh | /bin/bash
+curl -fsSL https://raw.githubusercontent.com/zznam/spoofdpi-macos-settings/v1.5.0/setup.sh | /bin/bash
 ```
 
 From an extracted release ZIP or a local checkout, run `./setup.sh` instead. Setup installs SpoofDPI with Homebrew, starts the local proxy and PAC helper, and configures automatic proxy selection for the network service you choose. If Homebrew is missing, setup offers to install it.
@@ -19,17 +19,29 @@ At the hidden prompt, type the domains to proxy, separated by spaces or commas, 
 Run this at any time, or use `./status.sh` from the extracted ZIP or a checkout.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/zznam/spoofdpi-macos-settings/v1.4.0/status.sh | /bin/bash
+curl -fsSL https://raw.githubusercontent.com/zznam/spoofdpi-macos-settings/v1.5.0/status.sh | /bin/bash
 ```
 
 The read-only check shows whether SpoofDPI is running, which enabled macOS network services are configured to use its local proxy (PAC, HTTP, or HTTPS), and how many base domains are configured. A base domain and its wildcard count as one entry. A list kept after uninstall appears as saved. Only the counts are displayed for domains.
+
+## Check a domain’s route
+
+Run this command and enter one hostname at the hidden prompt. From the ZIP or a checkout, run `./route.sh` to use the checker entirely offline.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/zznam/spoofdpi-macos-settings/v1.5.0/route.sh | /bin/bash
+```
+
+The checker reads your Mac’s current system proxy settings and, when selected, the installed local PAC file. It reports SpoofDPI, direct, or another configured proxy. A match in this setup’s PAC means SpoofDPI is tried first and a direct connection is allowed if it is unavailable. HTTP and HTTPS appear separately when their routes differ.
+
+The command downloads the checker before asking for a hostname. The lookup itself runs locally without DNS or a connection to the destination. Your input and configured domains stay out of the output. Custom or remote PAC logic that the checker cannot evaluate offline yields **Unknown**.
 
 ## Add or remove domains
 
 Run this command on a Mac where the local SpoofDPI proxy and PAC helper are running. From an extracted ZIP or checkout, run `./domains.sh`.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/zznam/spoofdpi-macos-settings/v1.4.0/domains.sh | /bin/bash
+curl -fsSL https://raw.githubusercontent.com/zznam/spoofdpi-macos-settings/v1.5.0/domains.sh | /bin/bash
 ```
 
 Choose `add` or `remove`, then type one or more domains at the hidden prompt, separated by spaces or commas. A base domain and its wildcard refer to one selection. Press Return at either prompt to cancel. Duplicate additions and removals of absent entries leave the proxy running without a restart.
@@ -54,7 +66,7 @@ Setup remains available to replace the entire selection. It stores `domains.txt`
 Run this command in Terminal as the user who ran setup. From the extracted ZIP or a checkout, run `./uninstall.sh`.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/zznam/spoofdpi-macos-settings/v1.4.0/uninstall.sh | /bin/bash
+curl -fsSL https://raw.githubusercontent.com/zznam/spoofdpi-macos-settings/v1.5.0/uninstall.sh | /bin/bash
 ```
 
 Choose **Keep** (the default) to save `~/.config/spoofdpi/domains.txt` for a future setup, or **Delete** to remove it. Both choices remove the generated proxy rules and PAC file. Uninstall reports any manually edited files it leaves for you to review.

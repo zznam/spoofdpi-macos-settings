@@ -28,7 +28,7 @@ main() {
   if [[ -n "$script" && -f "$script" ]]; then bundle=$(cd "$(dirname "$script")" && pwd -P); fi
   if [[ -z "$bundle" || ! -f "$bundle/scripts/edit_domains.py" ]]; then
     /usr/bin/curl -q --fail --silent --show-error --location --proto '=https' \
-      https://github.com/zznam/spoofdpi-macos-settings/releases/download/v1.4.0/spoofdpi-macos-settings.zip -o "$work/editor.zip"
+      https://github.com/zznam/spoofdpi-macos-settings/releases/download/v1.5.0/spoofdpi-macos-settings.zip -o "$work/editor.zip"
     /usr/bin/unzip -q "$work/editor.zip" -d "$work"
     bundle="$work/spoofdpi-macos-settings"
   fi
