@@ -199,6 +199,67 @@ sys.exit(status)
         self.assertEqual(report["health"], {"state": "degraded", "proxy_listener": "non_loopback_bind",
                                             "pac": {"/proxy.pac": "ok", "/": "content_mismatch"}})
 
+    def test_filtered_service_checks_only_that_service(self):
+        self.services("Wi-Fi", "USB Ethernet", "*Inactive")
+        self.pac("Wi-Fi", True, LOCAL_PAC)
+        # Reads for the other service would create a sentinel and fail the read-only assertion.
+        for key in list(self.reads):
+            if key.endswith("USB Ethernet"):
+                del self.reads[key]
+        report = json.loads(self.run_status(args=["--service", "Wi-Fi", "--json"]))
+        self.assertEqual(report["services"], [{"name": "Wi-Fi", "methods": ["PAC"]}])
+        self.assertEqual(report["service_filter"], {"state": "enabled"})
+        self.assertIn("Requested service: disabled", self.run_status(args=["--service", "Inactive"]))
+        missing = json.loads(self.run_status(status=1, args=["--json", "--service", PRIVATE_DOMAIN]))
+        self.assertEqual(missing["service_filter"], {"state": "missing"})
+        self.assertEqual(missing["incomplete"], ["network_services"])
+
+    def test_watch_streams_complete_json_objects_and_rejects_bad_options_privately(self):
+        output = self.run_status(args=["--watch", "1", "--count", "2", "--json"])
+        samples = [json.loads(line) for line in output.splitlines()]
+        self.assertEqual(len(samples), 2)
+        self.assertEqual(samples[0], samples[1])
+        for args in (["--count", "1"], ["--watch", "0"], ["--watch", PRIVATE_DOMAIN], ["--service"]):
+            with self.subTest(args=args):
+                self.assertIn("usage:", self.run_status(status=2, args=args))
+
+    def test_permissions_checks_modes_and_never_follows_symlinks(self):
+        absent = json.loads(self.run_status(args=["--permissions", "--json"]))["permissions"]
+        self.assertEqual(absent, {"state": "absent", "checked": 0, "findings": []})
+        self.write_pac([PRIVATE_DOMAIN])
+        self.config.chmod(0o700)
+        (self.config / "proxy.pac").chmod(0o600)
+        self.assertIn("File permissions: ok (2 items checked)", self.run_status(args=["--permissions"]))
+        snapshots = self.config / ".domain-edit-pending" / "before"
+        snapshots.mkdir(parents=True)
+        snapshots.chmod(0o700)
+        snapshots.parent.chmod(0o700)
+        (snapshots / "spoofdpi.toml").write_text(PRIVATE_DOMAIN)
+        (snapshots / "spoofdpi.toml").chmod(0o640)
+        private = self.root / "outside-the-configuration"
+        private.write_text(PRIVATE_DOMAIN)
+        (self.config / "domains.txt").symlink_to(private)
+        (self.config / "pac_server.py").touch(mode=0o600)
+        (self.config / "pac_server.py").chmod(0o666)
+        report = json.loads(self.run_status(status=1, args=["--permissions", "--json"]))
+        self.assertEqual(report["permissions"]["state"], "review")
+        self.assertEqual(report["domains"]["saved_state"], "unreadable")
+        self.assertCountEqual(report["permissions"]["findings"], [
+            {"item": ".domain-edit-pending/before/spoofdpi.toml", "issue": "group_or_other_permissions"},
+            {"item": "domains.txt", "issue": "symbolic_link"},
+            {"item": "pac_server.py", "issue": "group_or_other_permissions"},
+        ])
+
+    def test_linked_config_parent_is_supported_outside_the_permissions_audit(self):
+        self.write_pac([PRIVATE_DOMAIN])
+        directory = self.root / "private-config"
+        self.config.parent.rename(directory)
+        self.config.parent.symlink_to(directory, target_is_directory=True)
+        self.assertIn("Configured domains: 1", self.run_status())
+        report = json.loads(self.run_status(status=1, args=["--json", "--permissions"]))
+        self.assertEqual(report["permissions"]["findings"], [{"item": "config parent", "issue": "symbolic_link"}])
+        self.assertIsNone(report["domains"]["configured"])
+
     def test_running_service_routes_and_domain_count(self):
         self.process("S    spoofdpi\nR    other")
         self.services("Wi-Fi", "USB Ethernet", "Other", "*Disabled")

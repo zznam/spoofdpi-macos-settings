@@ -65,6 +65,9 @@ class DomainToolsTests(unittest.TestCase):
         with patch.object(editor, "ask_domains") as prompt, patch.object(editor, "recover") as recovery:
             for operation in (lambda: editor.edit(ROOT, self.config, "add", dry_run=True),
                               lambda: editor.check(ROOT, self.config),
+                              lambda: editor.coverage(ROOT, self.config),
+                              lambda: editor.replace_selection(ROOT, self.config, self.foreign, preview=True),
+                              lambda: editor.replace_selection(ROOT, self.config, self.foreign),
                               lambda: editor.export_domains(ROOT, self.config, self.root / "copy")):
                 with self.assertRaisesRegex(configure.SetupError, "pending"):
                     operation()
@@ -102,6 +105,87 @@ class DomainToolsTests(unittest.TestCase):
                 editor.edit(ROOT, self.config, "add", source=self.foreign)
         self.assertNotIn(CURRENT, str(error.exception))
         self.assertEqual(before, self.snapshot())
+        self.runtime.assert_not_called()
+
+    def test_replacement_diff_and_equal_size_swap(self):
+        self.foreign.write_text("*.{}., {} # comment".format(ADDITION.upper(), ADDITION))
+        before = self.snapshot()
+        with patch("builtins.input", side_effect=AssertionError("Diff must not prompt")):
+            editor.replace_selection(ROOT, self.config, self.foreign, preview=True)
+        self.assertIn("Would add 1 and remove 1. The resulting count is 1.", self.output.getvalue())
+        for answer in ("", "n"):
+            with patch("builtins.input", return_value=answer):
+                editor.replace_selection(ROOT, self.config, self.foreign)
+        self.assertEqual(before, self.snapshot())
+        self.runtime.assert_not_called()
+        with patch("builtins.input", return_value="yes"):
+            self.runtime.return_value.apply.side_effect = OSError("failed: " + CURRENT)
+            with self.assertRaisesRegex(configure.SetupError, "previous selection was restored"):
+                editor.replace_selection(ROOT, self.config, self.foreign)
+            self.runtime.return_value.rollback.assert_called_once_with()
+            self.assertEqual(before, self.snapshot())
+            self.runtime.return_value.apply.side_effect = None
+            editor.replace_selection(ROOT, self.config, self.foreign)
+        self.assertEqual([ADDITION], editor.active_selection(ROOT, self.config).domains)
+
+    def test_replacement_requires_clear_confirmation_for_empty_input(self):
+        before = self.snapshot()
+        self.foreign.write_text("# Comment-only file\n")
+        for answer in ("", "yes", "clear"):
+            with patch("builtins.input", return_value=answer):
+                editor.replace_selection(ROOT, self.config, self.foreign)
+        self.assertEqual(before, self.snapshot())
+        self.runtime.assert_not_called()
+        with patch("builtins.input", return_value="CLEAR"):
+            editor.replace_selection(ROOT, self.config, self.foreign)
+        self.assertEqual([], editor.active_selection(ROOT, self.config).domains)
+        self.runtime.return_value.apply.assert_called_once_with()
+
+    def test_replace_preserves_new_legacy_list_created_after_preview(self):
+        saved = self.config / "domains.txt"
+        saved.unlink()
+        before = self.snapshot()
+
+        def add_list_during_confirmation(prompt):
+            saved.write_text(CURRENT + "\n")
+            return "yes"
+
+        with patch("builtins.input", side_effect=add_list_during_confirmation):
+            with self.assertRaisesRegex(configure.SetupError, "configuration changed"):
+                editor.replace_selection(ROOT, self.config, self.foreign)
+        self.assertEqual(CURRENT + "\n", saved.read_text())
+        self.assertEqual(before, {k: v for k, v in self.snapshot().items() if k != "domains.txt"})
+        self.assertFalse((self.config / editor.PENDING).exists())
+        self.runtime.return_value.apply.assert_not_called()
+
+    def test_replacement_reordered_or_invalid_file_preserves_selection(self):
+        for name, data in configure.render(configure.read_templates(ROOT), [CURRENT, ADDITION]).items():
+            (self.config / name).write_text(data)
+        before = self.snapshot()
+        with patch("builtins.input", side_effect=AssertionError("Must not prompt")):
+            editor.replace_selection(ROOT, self.config, self.foreign)
+            self.assertIn("Would add 0 and remove 0", self.output.getvalue())
+            self.foreign.write_text(CURRENT + "\nhttps://" + ADDITION)
+            for preview in (False, True):
+                with self.assertRaises(configure.SetupError) as error:
+                    editor.replace_selection(ROOT, self.config, self.foreign, preview=preview)
+                self.assertNotIn(ADDITION, str(error.exception))
+        self.assertEqual(before, self.snapshot())
+        self.runtime.assert_not_called()
+
+    def test_coverage_counts_ancestors_at_label_boundaries_in_active_and_retained_lists(self):
+        domains = ["twice.deep." + CURRENT, "sibling." + CURRENT, "un" + CURRENT, CURRENT, "deep." + CURRENT]
+        for name, data in configure.render(configure.read_templates(ROOT), domains).items():
+            (self.config / name).write_text(data)
+        before = self.snapshot()
+        editor.coverage(ROOT, self.config)
+        self.assertIn("Active selection\n  Explicit entries  5", self.output.getvalue())
+        self.assertIn("Covered by a selected parent  3\n  Independent entries  2", self.output.getvalue())
+        self.assertEqual(before, self.snapshot())
+        (self.config / "proxy.pac").unlink()
+        (self.config / "spoofdpi.toml").unlink()
+        editor.coverage(ROOT, self.config)
+        self.assertIn("Retained selection\n  Explicit entries  5\n  Covered by a selected parent  3", self.output.getvalue())
         self.runtime.assert_not_called()
 
     def test_export_no_clobber_owner_only_and_round_trip(self):

@@ -3,7 +3,7 @@
 set -euo pipefail
 
 usage() {
-  printf '%s\n' 'Usage: domains.sh [add|remove] | --dry-run [add|remove] | import FILE | export FILE | check'
+  printf '%s\n' 'Usage: domains.sh [add|remove] | --dry-run [add|remove] | import FILE | export FILE | diff FILE | replace FILE | coverage | check'
 }
 
 main() {
@@ -15,10 +15,10 @@ main() {
       if (( $# > 2 )) || { (( $# == 2 )) && [[ "$2" != add && "$2" != remove ]]; }; then
         usage >&2; return 2
       fi ;;
-    import|export)
+    import|export|diff|replace)
       [[ $# == 2 && -n "$2" ]] || { usage >&2; return 2; }
-      if [[ "$1" == export ]]; then interactive=false; mutating=false; fi ;;
-    check)
+      if [[ "$1" == export || "$1" == diff ]]; then interactive=false; mutating=false; fi ;;
+    check|coverage)
       (( $# == 1 )) || { usage >&2; return 2; }
       interactive=false; mutating=false ;;
     -h|--help) usage; return ;;
@@ -48,9 +48,9 @@ main() {
   if [[ -z "$bundle" || ! -f "$bundle/scripts/edit_domains.py" ]]; then
     work=$(mktemp -d "${TMPDIR:-/tmp}/spoofdpi-edit.XXXXXXXX")
     /usr/bin/curl -q --fail --silent --show-error --location --proto '=https' \
-      https://github.com/zznam/spoofdpi-macos-settings/releases/download/v1.6.0/spoofdpi-macos-settings.zip -o "$work/spoofdpi-macos-settings.zip"
+      https://github.com/zznam/spoofdpi-macos-settings/releases/download/v1.7.0/spoofdpi-macos-settings.zip -o "$work/spoofdpi-macos-settings.zip"
     /usr/bin/curl -q --fail --silent --show-error --location --proto '=https' \
-      https://raw.githubusercontent.com/zznam/spoofdpi-macos-settings/v1.6.0/release/SHA256SUMS -o "$work/SHA256SUMS"
+      https://raw.githubusercontent.com/zznam/spoofdpi-macos-settings/v1.7.0/release/SHA256SUMS -o "$work/SHA256SUMS"
     if ! (cd "$work" && /usr/bin/shasum -a 256 spoofdpi-macos-settings.zip | /usr/bin/cmp -s - SHA256SUMS); then
       printf 'Release checksum verification failed. Download cancelled.\n' >&2
       return 1

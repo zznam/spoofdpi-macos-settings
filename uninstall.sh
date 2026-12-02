@@ -43,28 +43,31 @@ main() {
   local listing="$config/domains.txt" retained="$config/.domains-retained"
   local journal="$config/restore-state.json" receipt="$config/.setup-components/receipt.json"
   local removed="$config/.uninstall-files-removed" choice=keep recognized name
-  local owns_config=false generated=false restore_proxy=false finished=false
+  local plan=${1:-} owns_config=false generated=false restore_proxy=false finished=false
   [[ ! -L "$config" ]] || die 'The config directory is a symbolic link. Inspect it before uninstalling.'
   [[ -d "$config" ]] || { printf 'No setup was found for this user.\n'; return; }
 
   held_lock=''
-  work=$(mktemp -d "${TMPDIR:-/tmp}/spoofdpi-uninstall.XXXXXXXX")
-  trap 'rm -rf "$work"; if [[ -n "${held_lock:-}" ]]; then rm -f "$held_lock"; fi' EXIT
+  work=''
+  trap 'if [[ -n "$work" ]]; then rm -rf "$work"; fi; if [[ -n "$held_lock" ]]; then rm -f "$held_lock"; fi' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  /usr/bin/shlock -p "$$" -f "$HOME/.config/.spoofdpi-installer.lock" ||
-    die 'A SpoofDPI setup or uninstall is already running.'
-  held_lock="$HOME/.config/.spoofdpi-installer.lock"
+  if [[ "$plan" != --plan ]]; then
+    /usr/bin/shlock -p "$$" -f "$HOME/.config/.spoofdpi-installer.lock" ||
+      die 'A SpoofDPI setup or uninstall is already running.'
+    held_lock="$HOME/.config/.spoofdpi-installer.lock"
+  fi
 
   for name in "$retained" "$journal" "$config/.setup-components" "$receipt" "$removed"; do
     [[ ! -L "$name" ]] || die 'A setup record is a symbolic link. Inspect the config directory before uninstalling.'
   done
   if [[ -n "$script" && -f "$script" ]]; then bundle=$(cd "$(dirname "$script")" && pwd -P); fi
   if [[ -z "$bundle" || ! -f "$bundle/scripts/proxy_state.py" ]]; then
+    work=$(mktemp -d "${TMPDIR:-/tmp}/spoofdpi-uninstall.XXXXXXXX")
     /usr/bin/curl -q --fail --silent --show-error --location --proto '=https' \
-      https://github.com/zznam/spoofdpi-macos-settings/releases/download/v1.6.0/spoofdpi-macos-settings.zip -o "$work/spoofdpi-macos-settings.zip"
+      https://github.com/zznam/spoofdpi-macos-settings/releases/download/v1.7.0/spoofdpi-macos-settings.zip -o "$work/spoofdpi-macos-settings.zip"
     /usr/bin/curl -q --fail --silent --show-error --location --proto '=https' \
-      https://raw.githubusercontent.com/zznam/spoofdpi-macos-settings/v1.6.0/release/SHA256SUMS -o "$work/SHA256SUMS"
+      https://raw.githubusercontent.com/zznam/spoofdpi-macos-settings/v1.7.0/release/SHA256SUMS -o "$work/SHA256SUMS"
     if ! (cd "$work" && /usr/bin/shasum -a 256 spoofdpi-macos-settings.zip | /usr/bin/cmp -s - SHA256SUMS); then
       printf 'Release checksum verification failed. Download cancelled.\n' >&2
       return 1
@@ -77,10 +80,12 @@ main() {
     die 'The uninstall bundle is incomplete.'
 
   if [[ -e "$config/.domain-edit-pending" || -L "$config/.domain-edit-pending" ]]; then
+    [[ "$plan" != --plan ]] || die 'A domain edit is pending. Uninstall will recover it before planning subsequent changes.'
     /usr/bin/python3 -EsB "$bundle/scripts/edit_domains.py" --recover
   fi
 
-  recognized=$(/usr/bin/python3 -B "$bundle/scripts/configure.py" --managed-files "$bundle" "$config")
+  recognized=$(/usr/bin/python3 -EsB "$bundle/scripts/configure.py" --managed-files "$bundle" "$config" 2>/dev/null) ||
+    die 'Could not identify the generated configuration files. Inspect the local setup and retry.'
   recognized=$'\n'"$recognized"$'\n'
   # v1.1 wrote no receipt. Require the private list and the renderer’s fingerprint.
   if [[ -f "$listing" && ! -L "$listing" && -f "$config/.setup.lock" ]] &&
@@ -94,6 +99,11 @@ main() {
   fi
   if [[ "$restore_proxy" == true || ( -f "$receipt" && ( "$generated" == true || -f "$removed" ) ) ]]; then
     owns_config=true
+  fi
+  if [[ "$plan" == --plan ]]; then
+    [[ -f "$bundle/scripts/uninstall_plan.py" ]] || die 'The uninstall preview helper is missing.'
+    /usr/bin/python3 -EsB "$bundle/scripts/uninstall_plan.py" "$bundle" "$config" "$owns_config" "$restore_proxy" "$recognized"
+    return
   fi
   if [[ "$owns_config" == false && ! -f "$receipt" ]]; then
     if [[ -f "$retained" && "$(cat "$retained")" == retained-domains-v1 ]]; then
@@ -136,4 +146,9 @@ main() {
   printf 'SpoofDPI setup removed.\n'
 }
 
-main "$@" </dev/tty
+case "$#:${1:-}" in
+  0:) main </dev/tty ;;
+  1:--plan) main --plan ;;
+  1:--help|1:-h) echo 'Usage: uninstall.sh [--plan]' ;;
+  *) echo 'Usage: uninstall.sh [--plan]' >&2; exit 2 ;;
+esac

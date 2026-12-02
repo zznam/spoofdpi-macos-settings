@@ -57,6 +57,87 @@ services_ready() {
     /usr/bin/curl -q --noproxy '*' --fail --silent --max-time 2 "$pac_url" | cmp -s - "$config/proxy.pac"
 }
 
+preflight() {
+  [[ "$(uname -s)" == Darwin ]] || die 'This setup requires macOS.'
+  [[ "$(id -u)" != 0 ]] || die 'Run preflight as the signed-in user.'
+  export LC_ALL=C HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_AUTO_UPDATE=1
+  local config="$HOME/.config/spoofdpi" gui="gui/$(id -u)" brew cellar listing n port
+  local result=0 tools=false source=${BASH_SOURCE[0]:-} templates= file
+  if /usr/bin/xcode-select -p >/dev/null 2>&1 &&
+      /usr/bin/python3 -IB -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1; then
+    tools=true
+    echo 'Developer tools and system Python: available.'
+  else
+    echo 'Developer tools or system Python: missing. Install the macOS Command Line Tools.'
+  fi
+  if brew=$(find_brew); then
+    echo 'Homebrew: installed.'
+    [[ "$tools" == true ]] || result=1
+    if cellar=$("$brew" --cellar 2>/dev/null) && [[ "$cellar" == /* ]]; then
+      if compgen -G "$cellar/spoofdpi/*/bin/spoofdpi" >/dev/null; then
+        echo 'SpoofDPI: installed.'
+      else
+        echo 'SpoofDPI: setup will install the formula.'
+      fi
+    else
+      echo 'SpoofDPI: could not inspect the Homebrew installation.'
+      result=1
+    fi
+  else
+    echo 'Homebrew and SpoofDPI: setup will offer to install Homebrew and its prerequisites, then install SpoofDPI.'
+  fi
+  if listing=$(/usr/sbin/networksetup -listallnetworkservices 2>/dev/null) &&
+      [[ "${listing%%$'\n'*}" == *asterisk* ]]; then
+    n=$(printf '%s\n' "$listing" | awk 'NR > 1 && NF && substr($0,1,1) != "*" {n++} END {print n+0}')
+    printf 'Enabled network services: %s.\n' "$n"
+    [[ "$n" != 0 ]] || { echo 'Enable a network service before setup.'; result=1; }
+  else
+    echo 'Network services: could not read macOS network settings.'
+    result=1
+  fi
+  for port in 8080 18081; do
+    if /usr/bin/nc -z -G 1 127.0.0.1 "$port" >/dev/null 2>&1; then
+      if { [[ "$port" == 18081 ]] && managed_listener "$port" local.spoofdpi.pac; } ||
+          { [[ "$port" == 8080 ]] && { managed_listener "$port" sh.brew.spoofdpi ||
+                                         managed_listener "$port" homebrew.mxcl.spoofdpi; }; }; then
+        printf 'Loopback port %s: already managed.\n' "$port"
+      else
+        printf 'Loopback port %s: in use by an unverified listener. Review it before setup.\n' "$port"
+        result=1
+      fi
+    else
+      printf 'Loopback port %s: no connection accepted.\n' "$port"
+    fi
+  done
+  if [[ -L "$config" || ( -e "$config" && ! -d "$config" ) ]]; then
+    echo 'Configuration: inspect the existing entry before setup.'
+    result=1
+  elif [[ -e "$config/.uninstall-files-removed" ]]; then
+    echo 'Configuration: finish the interrupted uninstall first.'
+    result=1
+  elif [[ -d "$config" ]]; then
+    if [[ -L "$config/domains.txt" || ( -e "$config/domains.txt" && ! -f "$config/domains.txt" ) ]]; then
+      echo 'Configuration: inspect the non-regular local domain list before setup.'
+      result=1
+    elif [[ ! -f "$config/domains.txt" ]]; then
+      if [[ -n "$source" && -f "$source" ]]; then templates=$(cd "$(dirname "$source")" && pwd -P)/config; fi
+      for file in proxy.pac spoofdpi.toml pac_server.py; do
+        if [[ -e "$config/$file" || -L "$config/$file" ]]; then
+          if [[ -z "$templates" || ! -f "$templates/$file" ]]; then
+            echo 'Configuration: existing files have no saved domain list. Run preflight from the extracted ZIP to check ownership.'
+            result=1; break
+          elif [[ ! -f "$config/$file" || -L "$config/$file" ]] || ! cmp -s "$config/$file" "$templates/$file"; then
+            echo 'Configuration: custom files found without a saved domain list. Back them up and move them aside before setup.'
+            result=1; break
+          fi
+        fi
+      done
+    fi
+  fi
+  if [[ "$result" == 0 ]]; then echo 'Preflight passed. Run setup in Terminal when ready.'; fi
+  return "$result"
+}
+
 main() {
   [[ "$(uname -s)" == Darwin ]] || die "This setup requires macOS."
   [[ "$(id -u)" != 0 ]] || die "Run setup as the signed-in user."
@@ -78,9 +159,9 @@ main() {
   if [[ -n "$script" && -f "$script" ]]; then bundle=$(cd "$(dirname "$script")" && pwd -P); fi
   if [[ -z "$bundle" || ! -f "$bundle/scripts/configure.py" ]]; then
     /usr/bin/curl -q --fail --silent --show-error --location --proto '=https' \
-      https://github.com/zznam/spoofdpi-macos-settings/releases/download/v1.6.0/spoofdpi-macos-settings.zip -o "$work/spoofdpi-macos-settings.zip"
+      https://github.com/zznam/spoofdpi-macos-settings/releases/download/v1.7.0/spoofdpi-macos-settings.zip -o "$work/spoofdpi-macos-settings.zip"
     /usr/bin/curl -q --fail --silent --show-error --location --proto '=https' \
-      https://raw.githubusercontent.com/zznam/spoofdpi-macos-settings/v1.6.0/release/SHA256SUMS -o "$work/SHA256SUMS"
+      https://raw.githubusercontent.com/zznam/spoofdpi-macos-settings/v1.7.0/release/SHA256SUMS -o "$work/SHA256SUMS"
     if ! (cd "$work" && /usr/bin/shasum -a 256 spoofdpi-macos-settings.zip | /usr/bin/cmp -s - SHA256SUMS); then
       printf 'Release checksum verification failed. Download cancelled.\n' >&2
       return 1
@@ -158,4 +239,9 @@ main() {
   printf 'SpoofDPI is ready on %s. Use the domain editor to add or remove domains.\n' "$service"
 }
 
-main "$@" </dev/tty
+case "$#:${1:-}" in
+  0:) main </dev/tty ;;
+  1:--preflight) preflight ;;
+  1:--help|1:-h) echo 'Usage: setup.sh [--preflight]' ;;
+  *) echo 'Usage: setup.sh [--preflight]' >&2; exit 2 ;;
+esac

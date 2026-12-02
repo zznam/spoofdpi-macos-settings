@@ -1,6 +1,7 @@
 """Validate decisions and privacy without any network or system proxy changes."""
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+import os
 from pathlib import Path
 import tempfile
 import types
@@ -144,6 +145,71 @@ class RouteCheckTests(unittest.TestCase):
                          expected=1, args=("--repeat", "--explain"))
         self.assertEqual(out.count("Unknown from the available local settings"), 2)
         self.assertIn("Session finished.", out)
+
+    def test_url_only_checks_its_scheme_without_disclosing_components(self):
+        settings = {"HTTPEnable": 1, "HTTPProxy": "127.0.0.1", "HTTPPort": 8080}
+        private = "user:secret@never-print.invalid:8443/private-path?q=hidden#fragment"
+        output = self.check(settings, ["https://" + private, "HTTP://" + private, ""],
+                            args=("--url", "--explain", "--repeat"))
+        self.assertIn("HTTPS: Direct. No proxy is enabled", output)
+        self.assertIn("HTTP: SpoofDPI. The manual proxy", output)
+        for secret in ("secret", "user:", "8443", "private-path", "q=hidden", "fragment"):
+            self.assertNotIn(secret, output)
+        self.assertEqual(self.check(LOCAL, ["https://sub." + SELECTED + ":443/sensitive"],
+                                    args=("--url",)), "HTTPS: SpoofDPI first, with a direct fallback.\n")
+
+    def test_url_reprompts_privately_for_invalid_schemes_hosts_and_ports(self):
+        invalid = ["ftp://chosen.invalid/path", "chosen.invalid", "https:///", "https://[",
+                   "https://chosen.invalid:65536", "https://chosen.invalid:no", "https://chosen.invalid:",
+                   "https://never-print.invalid\\@chosen.invalid", "https://[::1]/", "http://127.0.0.1/"]
+        output = self.check(LOCAL, invalid + ["https://never-print.invalid:8443/"], args=("--url",))
+        self.assertEqual(output.count("Enter an HTTP or HTTPS URL"), len(invalid))
+        self.assertIn("HTTPS: Direct.", output)
+
+    def test_file_aggregates_without_contacts_or_disclosures_and_snapshots_pac(self):
+        source = self.home / "private-input"
+        source.write_bytes(("﻿# list\n" + SELECTED + "\nsub." + SELECTED
+                            + "\nnever-print.invalid\n\n").encode() + b"\xff\n")
+        with patch.object(route, "load_pac", wraps=route.load_pac) as load:
+            output = self.check(LOCAL, [], expected=1, args=("--file", str(source)))
+        self.assertEqual(load.call_count, 1)
+        self.assertIn("Entries checked: 3. Invalid entries: 1. Entries with unknown routes: 0.", output)
+        self.assertIn("HTTPS: 2 SpoofDPI with direct fallback, 0 SpoofDPI, 1 direct", output)
+        self.assertIn("HTTP: 2 SpoofDPI with direct fallback, 0 SpoofDPI, 1 direct", output)
+        self.assertNotIn(str(source), output)
+
+    def test_url_file_only_counts_each_selected_protocol_and_flags_unresolved_routes(self):
+        source = self.home / "private-input"
+        source.write_text("http://never-print.invalid:8080/secret?q=test\nhttps://chosen.invalid/#sensitive\n")
+        settings = {"HTTPEnable": 1, "HTTPProxy": "127.0.0.1", "HTTPPort": 8080}
+        output = self.check(settings, [], args=("--file", str(source), "--url"))
+        self.assertIn("HTTPS: 0 SpoofDPI with direct fallback, 0 SpoofDPI, 1 direct", output)
+        self.assertIn("HTTP: 0 SpoofDPI with direct fallback, 1 SpoofDPI, 0 direct", output)
+        output = self.check({"HTTPEnable": 1}, [], expected=1, args=("--url", "--file", str(source)))
+        self.assertIn("Entries with unknown routes: 1.", output)
+        self.assertNotIn("secret", output)
+        self.assertNotIn("sensitive", output)
+        output = self.check(None, [], expected=1, args=("--url", "--file", str(source)))
+        self.assertIn("Entries with unknown routes: 2.", output)
+
+    def test_file_errors_and_bad_invocations_hide_paths_and_arguments(self):
+        source = self.home / "private-input"
+        for kind in ("missing", "directory", "fifo"):
+            if kind == "directory":
+                source.mkdir()
+            if kind == "fifo":
+                source.rmdir()
+                os.mkfifo(source)
+            with self.subTest(kind=kind):
+                output = self.check({}, [], expected=1, args=("--file", str(source)))
+                self.assertIn("regular local input file", output)
+                self.assertNotIn(str(source), output)
+        for args in (("--file",), ("--file", "--url"), ("--file", str(source), "--repeat"),
+                     ("--file", str(source), "--explain"), ("never-print.invalid",)):
+            with self.subTest(args=args):
+                output = self.check({}, [], expected=2, args=args)
+                self.assertIn("Usage", output)
+                self.assertNotIn(str(source), output)
 
 
 if __name__ == "__main__":

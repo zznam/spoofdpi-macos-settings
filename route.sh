@@ -1,12 +1,6 @@
 #!/bin/bash
 # Run from a release ZIP or directly from a pipe. No domain belongs on the command line.
 set -eu
-for option in "$@"; do
-  case "$option" in
-    --explain|--repeat) ;;
-    *) printf 'Usage: route.sh [--explain] [--repeat]. Enter hostnames at the hidden prompt.\n' >&2; exit 2 ;;
-  esac
-done
 if [[ "$(/usr/bin/uname -s)" != Darwin ]]; then
   printf 'This route check requires macOS.\n' >&2
   exit 1
@@ -22,6 +16,7 @@ else
   exit 1
 fi
 exec "$python" -I -B - "$@" <<'PY'
+from functools import lru_cache
 import getpass
 import ipaddress
 import json
@@ -31,6 +26,7 @@ import re
 import stat
 import subprocess
 import sys
+from urllib.parse import urlsplit
 import warnings
 
 LOCAL_PAC = re.compile(r"(?i:http://(?:localhost|127\.0\.0\.1)):18081(?:/proxy\.pac|/)?")
@@ -67,31 +63,52 @@ def normalize_host(value):
     return host
 
 
+def parse_query(value, url_mode):
+    if not url_mode:
+        return normalize_host(value), ("https", "http")
+    raw = value.strip()
+    if any(c.isspace() or ord(c) < 32 or ord(c) == 127 or c == "\\" for c in raw):
+        raise ValueError
+    url = urlsplit(raw)
+    if (url.scheme not in ("https", "http") or not url.hostname or url.netloc.endswith(":")
+            or url.port == 0 or "[" in url.netloc or "]" in url.netloc):
+        raise ValueError
+    return normalize_host(url.hostname), (url.scheme,)
+
+
 def body_lines(text):
     return [line.strip() for line in text.splitlines() if line.strip()]
 
 
-def pac_route(path, host):
+def load_pac(path):
     try:
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), encoding="utf-8") as source:
             if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-                return "unknown"
+                return None
             text = source.read()
         declaration = re.match(r"\s*var\s+PROXY_DOMAINS\s*=\s*(\[[^\]]*\])\s*;", text)
         if not declaration:
-            return "unknown"
+            return None
         body = body_lines(text[declaration.end():])
         expected = body_lines(PAC_FUNCTION)
         if body not in (expected, expected[:1] + expected[2:]):
-            return "unknown"
+            return None
         literal = re.sub(r'("\s*),\s*\]$', r'\1]', declaration[1])
         entries = json.loads(literal)
         if not isinstance(entries, list) or any(
                 not isinstance(d, str) or normalize_host(d) != d for d in entries):
-            return "unknown"
-        return "proxy-fallback" if any(host == d or host.endswith("." + d) for d in entries) else "direct"
+            return None
+        return frozenset(entries)
     except (OSError, ValueError, RecursionError):
+        return None
+
+
+def pac_route(domains, host):
+    if domains is None:
         return "unknown"
+    labels = host.split(".")
+    matched = any(".".join(labels[i:]) in domains for i in range(len(labels)))
+    return "proxy-fallback" if matched else "direct"
 
 
 def read_settings():
@@ -183,8 +200,9 @@ def configured_route(settings, scheme, host, pac_decision):
     return "other", "The manual settings point to another proxy."
 
 
-def ask_host(repeat):
-    prompt = "Domain to check (hidden, Return to {}): ".format("finish" if repeat else "cancel")
+def ask_query(repeat, url_mode):
+    prompt = "{} to check (hidden, Return to {}): ".format(
+        "URL" if url_mode else "Domain", "finish" if repeat else "cancel")
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
         while True:
@@ -192,34 +210,100 @@ def ask_host(repeat):
             if not value.strip():
                 return None
             try:
-                return normalize_host(value)
+                return parse_query(value, url_mode)
             except ValueError:
-                print("Enter a hostname without a URL, path, port, IP address, or wildcard.", file=sys.stderr)
+                if url_mode:
+                    print("Enter an HTTP or HTTPS URL with a domain name and a valid port.", file=sys.stderr)
+                else:
+                    print("Enter a hostname without a URL, path, port, IP address, or wildcard.", file=sys.stderr)
 
 
-def report_query(settings, host, explain):
-    cached = None
+def make_resolver(settings):
+    # One settings snapshot per batch, or per interactive query. Load a recognized PAC only on demand.
+    @lru_cache(maxsize=1)
+    def domains():
+        return load_pac(Path.home() / ".config/spoofdpi/proxy.pac")
 
-    def decision():
-        nonlocal cached
-        if cached is None:
-            cached = pac_route(Path.home() / ".config/spoofdpi/proxy.pac", host)
-        return cached
+    def resolve(host, schemes):
+        if settings is None:
+            return {s: ("unknown", "The system proxy settings could not be read.") for s in schemes}
+        return {s: configured_route(settings, s, host, lambda: pac_route(domains(), host)) for s in schemes}
 
-    https = configured_route(settings, "https", host, decision)
-    http = configured_route(settings, "http", host, decision)
-    if https == http or (not explain and https[0] == http[0]):
-        rows = [("Configured route", https)]
-    else:
-        rows = [("HTTPS", https), ("HTTP", http)]
+    return resolve
+
+
+def report_query(routes, explain):
+    rows = [(s.upper(), result) for s, result in routes.items()]
+    if len(rows) == 2:
+        https, http = routes["https"], routes["http"]
+        if https == http or (not explain and https[0] == http[0]):
+            rows = [("Configured route", https)]
     for label, (result, reason) in rows:
         print(label + ": " + RESULT[result] + (" " + reason if explain else ""))
-    return https[0] != "unknown" and http[0] != "unknown"
+    return all(result != "unknown" for result, reason in routes.values())
+
+
+def report_file(path, url_mode):
+    counts = {s: dict.fromkeys(RESULT, 0) for s in ("https", "http")}
+    checked = invalid = unknown = 0
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise ValueError
+            settings = read_settings()
+            resolve = make_resolver(settings)
+            for index, line in enumerate(source):
+                try:
+                    value = line.decode("utf-8-sig" if index == 0 else "utf-8").strip()
+                    if not value or value.startswith("#"):
+                        continue
+                    host, schemes = parse_query(value, url_mode)
+                except ValueError:
+                    invalid += 1
+                    continue
+                routes = resolve(host, schemes)
+                checked += 1
+                unknown += any(result == "unknown" for result, reason in routes.values())
+                for scheme, (result, reason) in routes.items():
+                    counts[scheme][result] += 1
+    except (OSError, ValueError):
+        print("Could not read a regular local input file.", file=sys.stderr)
+        return 1
+    print("Entries checked: {}. Invalid entries: {}. Entries with unknown routes: {}.".format(
+        checked, invalid, unknown))
+    for scheme, totals in counts.items():
+        print(scheme.upper() + ": " + ", ".join(
+            "{} {}".format(totals[key], label) for key, label in (
+                ("proxy-fallback", "SpoofDPI with direct fallback"), ("proxy", "SpoofDPI"),
+                ("direct", "direct"), ("other", "another proxy"), ("unknown", "unknown"))))
+    return int(bool(invalid or unknown or settings is None))
+
+
+USAGE = "Usage: route.sh [--url] [--repeat] [--explain] | route.sh [--url] --file FILE"
 
 
 def main(args=()):
-    repeat = "--repeat" in args
-    explain = "--explain" in args
+    options = list(args)
+    if options in (["--help"], ["-h"]):
+        print(USAGE)
+        return 0
+    path = None
+    if "--file" in options:
+        index = options.index("--file")
+        if index + 1 == len(options) or not options[index + 1] or options[index + 1].startswith("--"):
+            print(USAGE, file=sys.stderr)
+            return 2
+        path = options[index + 1]
+        del options[index:index + 2]
+    flags = set(options)
+    if flags - {"--url", "--repeat", "--explain"} or (path and flags - {"--url"}):
+        print(USAGE, file=sys.stderr)
+        return 2
+    url_mode = "--url" in flags
+    if path is not None:
+        return report_file(path, url_mode)
+    repeat = "--repeat" in flags
+    explain = "--explain" in flags
     if not repeat:
         settings = read_settings()
         if settings is None:
@@ -228,13 +312,13 @@ def main(args=()):
     status = 0
     while True:
         try:
-            host = ask_host(repeat)
+            query = ask_query(repeat, url_mode)
         except (getpass.GetPassWarning, OSError):
             print("Run this check in a foreground Terminal with hidden input available.", file=sys.stderr)
             return 1
         except (EOFError, KeyboardInterrupt):
-            host = None
-        if host is None:
+            query = None
+        if query is None:
             print("Session finished." if repeat else "Check cancelled.")
             return status
         if repeat:
@@ -242,7 +326,7 @@ def main(args=()):
         if settings is None:
             print("Could not read the current macOS proxy settings.", file=sys.stderr)
             status = 1
-        elif not report_query(settings, host, explain):
+        elif not report_query(make_resolver(settings)(*query), explain):
             status = 1
         if not repeat:
             return status

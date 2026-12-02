@@ -78,6 +78,8 @@ def prepare(config, original, updated, snapshot):
         before, after = record / "before", record / "after"
         before.mkdir(mode=0o700)
         after.mkdir(mode=0o700)
+        if any(contents(config / name) is not None for name in FILES if name not in original):
+            raise SetupError("The local configuration changed. Retry the edit.")
         for name, data in updated.items():
             source = config / name
             if contents(source) != original[name]:
@@ -159,6 +161,13 @@ def guard_pending(config):
         raise SetupError("A domain edit is pending. Run the interactive editor to complete recovery.")
 
 
+def active_selection(bundle, config):
+    selection = domain_files.load_selection(bundle, config)
+    if "domains.txt" not in selection.originals and (config / ".setup-components" / "receipt.json").is_file():
+        raise SetupError("The saved domain list is missing from this managed installation.")
+    return selection
+
+
 def selection_or_retained(bundle, config):
     guard_pending(config)
     if config.is_symlink():
@@ -177,10 +186,7 @@ def selection_or_retained(bundle, config):
                 return parse_domains(saved.decode("utf-8")), True
             except ValueError:
                 raise SetupError("The retained domain list contains an invalid entry.") from None
-    selection = domain_files.load_selection(bundle, config)
-    if "domains.txt" not in selection.originals and receipt.is_file():
-        raise SetupError("The saved domain list is missing from this managed installation.")
-    return selection.domains, False
+    return active_selection(bundle, config).domains, False
 
 
 def check(bundle, config):
@@ -189,6 +195,20 @@ def check(bundle, config):
     if retained:
         raise SetupError("Retained list only. {} saved domains, no active managed selection.".format(len(domains)))
     print("Consistent. {} configured domains.".format(len(domains)))
+
+
+def coverage(bundle, config):
+    domains, retained = selection_or_retained(bundle, config)
+    selected = set(domains)
+    covered = 0
+    for domain in selected:
+        # Check only suffixes beginning at a DNS label boundary.
+        if any(domain[i + 1:] in selected for i, char in enumerate(domain) if char == "."):
+            covered += 1
+    guard_pending(config)
+    kind = "Retained" if retained else "Active"
+    print("{} selection\n  Explicit entries  {}\n  Covered by a selected parent  {}\n  Independent entries  {}"
+          .format(kind, len(selected), covered, len(selected) - covered))
 
 
 def export_domains(bundle, config, destination):
@@ -226,10 +246,39 @@ def import_entries(source):
     try:
         with os.fdopen(os.open(source, os.O_RDONLY | os.O_NONBLOCK), encoding="utf-8-sig") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise SetupError("Choose a regular local text file for import.")
+                raise SetupError("Choose a regular local text file.")
             return parse_domains("\n".join(line.partition("#")[0] for line in stream))
     except (OSError, ValueError):
-        raise SetupError("Could not import this file. Use UTF-8 text containing valid domain names.") from None
+        raise SetupError("Could not read this file. Use UTF-8 text containing valid domain names.") from None
+
+
+def verify_preview(config, selection):
+    guard_pending(config)
+    if any(contents(config / name) != selection.originals.get(name) for name in FILES):
+        raise SetupError("The domain selection changed while preparing the preview. Retry the command.")
+
+
+def replace_selection(bundle, config, source, preview=False):
+    guard_pending(config)
+    selection = active_selection(bundle, config)
+    desired = import_entries(source)
+    current_set = set(selection.domains)
+    desired_set = set(desired)
+    added = len(desired_set - current_set)
+    removed = len(current_set - desired_set)
+    verify_preview(config, selection)
+    print("Would add {} and remove {}. The resulting count is {}.".format(added, removed, len(desired)))
+    if preview or not (added or removed):
+        return
+    if desired:
+        confirmed = input("Apply this replacement? [y/N] ").strip().lower() in ("y", "yes")
+    else:
+        confirmed = input("Clear the entire selection? Type CLEAR to confirm: ").strip() == "CLEAR"
+    if not confirmed:
+        print("Replacement cancelled.")
+        return
+    apply_selection(config, selection, desired)
+    print("Replaced selection. Added {} and removed {}. The configured count is {}.".format(added, removed, len(desired)))
 
 
 def edit(bundle, config, action=None, *, dry_run=False, source=None):
@@ -237,7 +286,7 @@ def edit(bundle, config, action=None, *, dry_run=False, source=None):
         guard_pending(config)
     else:
         recover(config)
-    selection = domain_files.load_selection(bundle, config)
+    selection = active_selection(bundle, config)
     action = ask_action() if action is None else action
     if not action:
         print("Edit cancelled.")
@@ -260,9 +309,7 @@ def edit(bundle, config, action=None, *, dry_run=False, source=None):
         return
 
     if dry_run or source is not None:
-        guard_pending(config)
-        if any(contents(config / name) != selection.originals.get(name) for name in FILES):
-            raise SetupError("The domain selection changed while preparing the preview. Retry the command.")
+        verify_preview(config, selection)
         print("Would {} {}. {} domains after the change.".format(action, delta, len(updated)))
         if dry_run:
             return
@@ -270,6 +317,12 @@ def edit(bundle, config, action=None, *, dry_run=False, source=None):
             print("Import cancelled.")
             return
 
+    apply_selection(config, selection, updated)
+    print("{} {}. {} domains configured.".format(delta, "added" if action == "add" else "removed",
+                                                 len(updated)))
+
+
+def apply_selection(config, selection, updated):
     runtime = domain_runtime.Runtime(config)
     runtime.check()
     updated_files = selection.updated(updated)
@@ -290,8 +343,6 @@ def edit(bundle, config, action=None, *, dry_run=False, source=None):
                              "Rerun the domain command to retry.") from None
         raise SetupError("The edit could not be applied. The previous selection was restored.") from None
     discard(record)
-    print("{} {}. {} domains configured.".format(delta, "added" if action == "add" else "removed",
-                                                 len(updated)))
 
 
 def interrupted(signum, frame):
@@ -310,6 +361,10 @@ if __name__ == "__main__":
             recover(config)
         elif args == ["check"]:
             check(bundle, config)
+        elif args == ["coverage"]:
+            coverage(bundle, config)
+        elif len(args) == 2 and args[0] in ("diff", "replace"):
+            replace_selection(bundle, config, Path(args[1]), preview=args[0] == "diff")
         elif len(args) == 2 and args[0] == "export":
             export_domains(bundle, config, Path(args[1]))
         elif len(args) == 2 and args[0] == "import":

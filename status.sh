@@ -2,13 +2,11 @@
 # All inspection is local. The same script works from a checkout or a pipe.
 set -eu
 
-for arg in "$@"; do
-  case "$arg" in
-    --json|--health) ;;
-    -h|--help) printf 'Usage: status.sh [--json] [--health]\n'; exit 0 ;;
-    *) printf 'Usage: status.sh [--json] [--health]\n' >&2; exit 2 ;;
-  esac
-done
+usage='Usage: status.sh [--json] [--health] [--permissions] [--service NAME] [--watch SECONDS [--count N]]'
+if [[ $# -eq 1 && ( "$1" == --help || "$1" == -h ) ]]; then
+  printf '%s\n' "$usage"
+  exit 0
+fi
 
 if [[ "$(/usr/bin/uname -s)" != Darwin ]]; then
   printf 'This status check requires macOS.\n' >&2
@@ -28,6 +26,7 @@ fi
 
 export LC_ALL=C
 exec "$python" -I -B - "$@" <<'PY'
+import argparse
 import http.client
 import json
 import os
@@ -37,6 +36,7 @@ import socket
 import stat
 import subprocess
 import sys
+import time
 
 NETWORKSETUP = "/usr/sbin/networksetup"
 
@@ -96,15 +96,21 @@ def uses_proxy(service, option):
     return values["Server"].lower() in ("localhost", "127.0.0.1") and values["Port"] == "8080"
 
 
-def service_routes():
+def service_routes(wanted):
     output = read_command(NETWORKSETUP, "-listallnetworkservices")
     lines = output.splitlines() if output else []
     if not lines or "asterisk" not in lines[0].lower():
-        return [], None
+        return [], None, "unknown"
     routes = []
     incomplete = 0
-    for service in lines[1:]:
-        if not service or service.startswith("*"):
+    state = "missing"
+    for entry in lines[1:]:
+        disabled = entry.startswith("*")
+        service = entry[1:] if disabled else entry
+        if not service or (wanted is not None and service != wanted):
+            continue
+        state = "disabled" if disabled else "enabled"
+        if disabled:
             continue
         methods = []
         partial = False
@@ -119,7 +125,7 @@ def service_routes():
             name = "".join(c if c.isprintable() else "?" for c in service)
             routes.append({"name": name, "methods": methods})
         incomplete += partial
-    return routes, incomplete
+    return routes, incomplete, state
 
 
 def unique_domains(entries):
@@ -186,12 +192,20 @@ def rule_domains(text):
     return names
 
 
-def domain_counts(config):
+def open_config_file(config, name, mode, guard_links, **kwargs):
+    if guard_links and (config.is_symlink() or config.parent.is_symlink()):
+        raise OSError("Linked configuration directory")
+    flags = os.O_RDONLY | os.O_NONBLOCK
+    fd = os.open(config / name, flags | os.O_NOFOLLOW if guard_links else flags)
+    return os.fdopen(fd, mode, **kwargs)
+
+
+def domain_counts(config, guard_links):
     unknown = object()
 
     def read(name, parse):
         try:
-            with os.fdopen(os.open(config / name, os.O_RDONLY | os.O_NONBLOCK), encoding="utf-8") as f:
+            with open_config_file(config, name, "r", guard_links, encoding="utf-8") as f:
                 if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                     return unknown
                 return parse(f.read())
@@ -267,11 +281,11 @@ def pac_response(path, expected):
         connection.close()
 
 
-def check_health(config, daemon):
+def check_health(config, daemon, guard_links):
     listener = proxy_listener()
     paths = ("/proxy.pac", "/")
     try:
-        with os.fdopen(os.open(config / "proxy.pac", os.O_RDONLY | os.O_NONBLOCK), "rb") as f:
+        with open_config_file(config, "proxy.pac", "rb", guard_links) as f:
             expected = f.read() if stat.S_ISREG(os.fstat(f.fileno()).st_mode) else None
     except OSError:
         expected = None
@@ -285,17 +299,68 @@ def check_health(config, daemon):
     return {"state": state, "proxy_listener": listener, "pac": pac}
 
 
+def file_permissions(config):
+    # Only these installer-owned names can appear in output. User exports are outside this audit.
+    selection = {"domains.txt": None, "proxy.pac": None, "spoofdpi.toml": None}
+    managed = dict(selection)
+    managed.update({
+        "pac_server.py": None, "restore-state.json": None,
+        ".setup-components": {**selection, "pac_server.py": None, "receipt.json": None,
+                              "local.spoofdpi.pac.plist": None},
+        ".domain-edit-pending": {"before": selection, "after": selection, "runtime.json": None,
+                                 ".runtime.tmp": None, ".replace": None},
+    })
+    findings = []
+    checked = 0
+
+    def inspect(path, children, role):
+        nonlocal checked
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return
+        except OSError:
+            findings.append({"item": role, "issue": "unreadable"})
+            return
+        checked += 1
+        if stat.S_ISLNK(info.st_mode):
+            findings.append({"item": role, "issue": "symbolic_link"})
+            return
+        valid = stat.S_ISREG(info.st_mode) if children is None else stat.S_ISDIR(info.st_mode)
+        if not valid:
+            findings.append({"item": role, "issue": "unexpected_type"})
+            return
+        if info.st_uid != os.getuid():
+            findings.append({"item": role, "issue": "other_owner"})
+        if info.st_mode & 0o077:
+            findings.append({"item": role, "issue": "group_or_other_permissions"})
+        if children:
+            for name, nested in children.items():
+                inspect(path / name, nested, name if role == "config" else role + "/" + name)
+
+    if config.parent.is_symlink():
+        checked += 1
+        findings.append({"item": "config parent", "issue": "symbolic_link"})
+    else:
+        inspect(config, managed, "config")
+    state = "review" if findings else ("ok" if checked else "absent")
+    return {"state": state, "checked": checked, "findings": findings}
+
+
 def print_text(report):
     print("SpoofDPI: " + report["daemon"])
     print("Network services configured to use SpoofDPI:")
     for service in report["services"]:
         print("  {} ({})".format(service["name"], ", ".join(service["methods"])))
+    focused = report.get("service_filter")
+    if focused and focused["state"] != "enabled":
+        print("  Requested service: " + focused["state"])
     incomplete = report["incomplete_services"]
     if incomplete is None:
         print("  unknown (could not list network services)")
     elif incomplete:
         print("  unknown settings for {} network service(s)".format(incomplete))
-    elif not report["services"]:
+    elif not report["services"] and (not focused or focused["state"] == "enabled"):
         print("  none")
 
     domains = report["domains"]
@@ -315,6 +380,12 @@ def print_text(report):
     count = domains["configured"]
     print("Configured domains: " + ("unknown" if count is None else str(count)) + detail)
 
+    audit = report.get("permissions")
+    if audit:
+        print("File permissions: {} ({} items checked)".format(audit["state"], audit["checked"]))
+        for finding in audit["findings"]:
+            print("  {}: {}".format(finding["item"], finding["issue"].replace("_", " ")))
+
     health = report["health"]
     if health is not None:
         print("Health: " + health["state"])
@@ -323,30 +394,76 @@ def print_text(report):
             print("  PAC {}: {}".format(path, result.replace("_", " ")))
 
 
-def main(args):
+def snapshot(args):
     config = Path.home() / ".config" / "spoofdpi"
     daemon = daemon_state()
-    services, partial = service_routes()
-    domains = domain_counts(config)
+    services, partial, service_state = service_routes(args.service)
+    domains = domain_counts(config, args.permissions)
     incomplete = []
     if daemon == "unknown":
         incomplete.append("daemon")
-    if partial != 0:
+    if partial != 0 or (args.service is not None and service_state == "missing"):
         incomplete.append("network_services")
     if domains["configured"] is None:
         incomplete.append("configured_domains")
     if domains["saved_state"] == "unreadable":
         incomplete.append("saved_domains")
-    health = check_health(config, daemon) if "--health" in args else None
+    health = check_health(config, daemon, args.permissions) if args.health else None
     report = {"schema_version": 1, "daemon": daemon, "services": services, "incomplete_services": partial,
               "domains": domains, "incomplete": incomplete, "health": health}
-    if "--json" in args:
-        print(json.dumps(report))
-    else:
-        print_text(report)
-    return 1 if incomplete or (health is not None and health["state"] != "healthy") else 0
+    if args.service is not None:
+        # The filter may be a typo or contain private input. Emit only the matched state.
+        report["service_filter"] = {"state": service_state}
+    audit_failed = False
+    if args.permissions:
+        report["permissions"] = file_permissions(config)
+        audit_failed = report["permissions"]["state"] == "review"
+    failed = bool(incomplete or audit_failed or (health and health["state"] != "healthy"))
+    return report, int(failed)
+
+
+class StatusParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse's default diagnostic echoes the invalid argument.
+        self.exit(2, self.format_usage())
+
+
+def main(args):
+    parser = StatusParser(prog="status.sh", allow_abbrev=False)
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--health", action="store_true")
+    parser.add_argument("--permissions", action="store_true")
+    parser.add_argument("--service", metavar="NAME")
+    parser.add_argument("--watch", type=int, metavar="SECONDS")
+    parser.add_argument("--count", type=int, metavar="N")
+    options = parser.parse_args(args)
+    if (options.watch is not None and not 1 <= options.watch <= 86400
+            or options.count is not None and (options.watch is None or not 1 <= options.count <= 1000000)
+            or options.service == ""):
+        parser.error("invalid options")
+    samples = 0
+    while True:
+        report, code = snapshot(options)
+        samples += 1
+        if options.json:
+            print(json.dumps(report))
+        else:
+            if options.watch:
+                print("Sample {}".format(samples))
+            print_text(report)
+        sys.stdout.flush()
+        if options.watch is None or options.count == samples:
+            return code
+        time.sleep(options.watch)
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BrokenPipeError:
+        # A consumer such as head can stop reading a watch stream early.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(0)
 PY
