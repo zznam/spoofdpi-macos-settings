@@ -2,6 +2,14 @@
 # All inspection is local. The same script works from a checkout or a pipe.
 set -eu
 
+for arg in "$@"; do
+  case "$arg" in
+    --json|--health) ;;
+    -h|--help) printf 'Usage: status.sh [--json] [--health]\n'; exit 0 ;;
+    *) printf 'Usage: status.sh [--json] [--health]\n' >&2; exit 2 ;;
+  esac
+done
+
 if [[ "$(/usr/bin/uname -s)" != Darwin ]]; then
   printf 'This status check requires macOS.\n' >&2
   exit 1
@@ -19,13 +27,16 @@ else
 fi
 
 export LC_ALL=C
-exec "$python" -I -B - <<'PY'
+exec "$python" -I -B - "$@" <<'PY'
+import http.client
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import stat
 import subprocess
+import sys
 
 NETWORKSETUP = "/usr/sbin/networksetup"
 
@@ -85,14 +96,12 @@ def uses_proxy(service, option):
     return values["Server"].lower() in ("localhost", "127.0.0.1") and values["Port"] == "8080"
 
 
-def report_services():
-    print("Network services configured to use SpoofDPI:")
+def service_routes():
     output = read_command(NETWORKSETUP, "-listallnetworkservices")
     lines = output.splitlines() if output else []
     if not lines or "asterisk" not in lines[0].lower():
-        print("  unknown (could not list network services)")
-        return False
-    matched = False
+        return [], None
+    routes = []
     incomplete = 0
     for service in lines[1:]:
         if not service or service.startswith("*"):
@@ -107,15 +116,10 @@ def report_services():
             elif uses is None:
                 partial = True
         if methods:
-            matched = True
             name = "".join(c if c.isprintable() else "?" for c in service)
-            print("  {} ({})".format(name, ", ".join(methods)))
+            routes.append({"name": name, "methods": methods})
         incomplete += partial
-    if incomplete:
-        print("  unknown settings for {} network service(s)".format(incomplete))
-    elif not matched:
-        print("  none")
-    return incomplete == 0
+    return routes, incomplete
 
 
 def unique_domains(entries):
@@ -182,16 +186,15 @@ def rule_domains(text):
     return names
 
 
-def report_domains(config_dir):
-    config = Path(config_dir)
+def domain_counts(config):
     unknown = object()
 
     def read(name, parse):
-        path = config / name
         try:
-            if not stat.S_ISREG(path.stat().st_mode):
-                return unknown
-            return parse(path.read_text(encoding="utf-8"))
+            with os.fdopen(os.open(config / name, os.O_RDONLY | os.O_NONBLOCK), encoding="utf-8") as f:
+                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                    return unknown
+                return parse(f.read())
         except FileNotFoundError:
             return None
         except (OSError, ValueError, RecursionError):
@@ -199,32 +202,151 @@ def report_domains(config_dir):
 
     active = read("proxy.pac", pac_domains)
     saved = read("domains.txt", saved_domains)
-    notes = []
+    source = "pac"
     if active is None:
         active = read("spoofdpi.toml", rule_domains)
-        if active is None:
-            notes.append("no configuration found" if saved is None else "no PAC installed")
-        else:
-            notes.append("SpoofDPI rules only, no PAC installed")
-    if active is unknown:
-        count = "unknown"
+        source = "none" if active is None else "toml"
+    saved_state = "unreadable" if saved is unknown else "absent" if saved is None else "present"
+    return {
+        "configured": None if active is unknown else len(active or ()),
+        "source": source,
+        "saved": len(saved) if isinstance(saved, set) else None,
+        "saved_state": saved_state,
+        "matches_saved": active == saved if isinstance(active, set) and isinstance(saved, set) else None,
+    }
+
+
+PROXY_PORT = 8080
+PAC_PORT = 18081
+
+
+def proxy_listener():
+    # Send no request. An unrelated process might own the listening socket.
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.settimeout(2)
+            probe.connect(("127.0.0.1", PROXY_PORT))
+    except OSError:
+        return "unreachable"
+
+    rows = read_command("/usr/sbin/lsof", "-nP", "-a", "-i4TCP:" + str(PROXY_PORT), "-sTCP:LISTEN", "-Fpcn")
+    owners = set()
+    wildcard = False
+    command = ""
+    for row in (rows or "").splitlines():
+        if row.startswith("p"):
+            command = ""
+        elif row.startswith("c"):
+            command = row[1:]
+        elif row in ("n127.0.0.1:" + str(PROXY_PORT), "n*:" + str(PROXY_PORT)):
+            owners.add(command)
+            wildcard = wildcard or row.startswith("n*")
+    if not owners or "" in owners:
+        return "owner_unknown"
+    if owners != {"spoofdpi"}:
+        return "other_process"
+    return "non_loopback_bind" if wildcard else "ok"
+
+
+def pac_response(path, expected):
+    connection = http.client.HTTPConnection("127.0.0.1", PAC_PORT, timeout=2)
+    try:
+        connection.request("GET", path)
+        response = connection.getresponse()
+        if response.status != 200:
+            return "http_error"
+        mime = response.getheader("Content-Type", "").split(";", 1)[0].strip().lower()
+        if mime not in ("application/x-ns-proxy-autoconfig", "application/x-javascript-config"):
+            return "wrong_mime"
+        if response.length is not None and response.length != len(expected):
+            return "content_mismatch"
+        return "ok" if response.read(len(expected) + 1) == expected else "content_mismatch"
+    except (OSError, http.client.HTTPException):
+        return "unreachable"
+    finally:
+        connection.close()
+
+
+def check_health(config, daemon):
+    listener = proxy_listener()
+    paths = ("/proxy.pac", "/")
+    try:
+        with os.fdopen(os.open(config / "proxy.pac", os.O_RDONLY | os.O_NONBLOCK), "rb") as f:
+            expected = f.read() if stat.S_ISREG(os.fstat(f.fileno()).st_mode) else None
+    except OSError:
+        expected = None
+    pac = {path: "local_file_unavailable" if expected is None else pac_response(path, expected) for path in paths}
+    if daemon == "stopped":
+        state = "stopped"
+    elif daemon == "running" and listener == "ok" and all(result == "ok" for result in pac.values()):
+        state = "healthy"
     else:
-        count = str(len(active or ()))
-    if saved is unknown:
+        state = "degraded"
+    return {"state": state, "proxy_listener": listener, "pac": pac}
+
+
+def print_text(report):
+    print("SpoofDPI: " + report["daemon"])
+    print("Network services configured to use SpoofDPI:")
+    for service in report["services"]:
+        print("  {} ({})".format(service["name"], ", ".join(service["methods"])))
+    incomplete = report["incomplete_services"]
+    if incomplete is None:
+        print("  unknown (could not list network services)")
+    elif incomplete:
+        print("  unknown settings for {} network service(s)".format(incomplete))
+    elif not report["services"]:
+        print("  none")
+
+    domains = report["domains"]
+    notes = []
+    if domains["source"] == "none":
+        notes.append("no configuration found" if domains["saved_state"] == "absent" else "no PAC installed")
+    elif domains["source"] == "toml":
+        notes.append("SpoofDPI rules only, no PAC installed")
+    if domains["saved_state"] == "unreadable":
         notes.append("saved count unknown")
-    elif saved is not None and saved != active:
-        note = "{} saved".format(len(saved))
-        if isinstance(active, set) and len(active) == len(saved):
+    elif domains["saved"] is not None and not domains["matches_saved"]:
+        note = "{} saved".format(domains["saved"])
+        if domains["matches_saved"] is False and domains["configured"] == domains["saved"]:
             note += ", selection differs"
         notes.insert(0, note)
     detail = " (" + ", ".join(notes) + ")" if notes else ""
-    print("Configured domains: " + count + detail)
-    return active is not unknown and saved is not unknown
+    count = domains["configured"]
+    print("Configured domains: " + ("unknown" if count is None else str(count)) + detail)
+
+    health = report["health"]
+    if health is not None:
+        print("Health: " + health["state"])
+        print("  Proxy listener: " + health["proxy_listener"].replace("_", " "))
+        for path, result in health["pac"].items():
+            print("  PAC {}: {}".format(path, result.replace("_", " ")))
 
 
-state = daemon_state()
-print("SpoofDPI: " + state)
-services_ok = report_services()
-domains_ok = report_domains(Path.home() / ".config" / "spoofdpi")
-raise SystemExit(0 if state != "unknown" and services_ok and domains_ok else 1)
+def main(args):
+    config = Path.home() / ".config" / "spoofdpi"
+    daemon = daemon_state()
+    services, partial = service_routes()
+    domains = domain_counts(config)
+    incomplete = []
+    if daemon == "unknown":
+        incomplete.append("daemon")
+    if partial != 0:
+        incomplete.append("network_services")
+    if domains["configured"] is None:
+        incomplete.append("configured_domains")
+    if domains["saved_state"] == "unreadable":
+        incomplete.append("saved_domains")
+    health = check_health(config, daemon) if "--health" in args else None
+    report = {"schema_version": 1, "daemon": daemon, "services": services, "incomplete_services": partial,
+              "domains": domains, "incomplete": incomplete, "health": health}
+    if "--json" in args:
+        print(json.dumps(report))
+    else:
+        print_text(report)
+    return 1 if incomplete or (health is not None and health["state"] != "healthy") else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
 PY

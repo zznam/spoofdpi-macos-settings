@@ -6,7 +6,9 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import sys
+import tempfile
 import warnings
 
 from configure import SetupError, parse_domains
@@ -152,8 +154,89 @@ def recover(config):
     print("Recovered the previous configuration from the interrupted edit.")
 
 
-def edit(bundle, config, action=None):
-    recover(config)
+def guard_pending(config):
+    if (config / PENDING).exists() or (config / PENDING).is_symlink():
+        raise SetupError("A domain edit is pending. Run the interactive editor to complete recovery.")
+
+
+def selection_or_retained(bundle, config):
+    guard_pending(config)
+    if config.is_symlink():
+        raise SetupError("Inspect the linked domain configuration before continuing.")
+    marker = domain_files.read_local(config / ".domains-retained", optional=True)
+    if marker not in (None, b"retained-domains-v1\n"):
+        raise SetupError("Inspect the unrecognized retained-list record before continuing.")
+    receipt = config / ".setup-components" / "receipt.json"
+    unmanaged_list = not any(os.path.lexists(path) for path in
+                             (config / "proxy.pac", config / "spoofdpi.toml", receipt,
+                              config / ".uninstall-files-removed"))
+    if marker is not None or unmanaged_list:
+        saved = domain_files.read_local(config / "domains.txt", optional=True)
+        if saved is not None:
+            try:
+                return parse_domains(saved.decode("utf-8")), True
+            except ValueError:
+                raise SetupError("The retained domain list contains an invalid entry.") from None
+    selection = domain_files.load_selection(bundle, config)
+    if "domains.txt" not in selection.originals and receipt.is_file():
+        raise SetupError("The saved domain list is missing from this managed installation.")
+    return selection.domains, False
+
+
+def check(bundle, config):
+    domains, retained = selection_or_retained(bundle, config)
+    guard_pending(config)
+    if retained:
+        raise SetupError("Retained list only. {} saved domains, no active managed selection.".format(len(domains)))
+    print("Consistent. {} configured domains.".format(len(domains)))
+
+
+def export_domains(bundle, config, destination):
+    domains, _ = selection_or_retained(bundle, config)
+    guard_pending(config)
+    # A legacy installation can lack domains.txt; exporting there would change its ownership.
+    resolved = destination.parent.resolve() / destination.name
+    if config.resolve() in resolved.parents:
+        relative = resolved.relative_to(config.resolve())
+        reserved = FILES + ("pac_server.py", "restore-state.json", ".setup.lock", ".setup-components",
+                            ".domains-retained", ".uninstall-files-removed", PENDING)
+        if relative.parts[0] in reserved:
+            raise SetupError("Choose an export destination separate from installer-managed files.")
+    # Publish a complete owner-only file, even when another process chooses the same destination.
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=destination.parent,
+                                         prefix=".spoofdpi-export-", delete=False) as stream:
+            temp = Path(stream.name)
+            stream.writelines(name + "\n" for name in domains)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temp, destination)
+    except FileExistsError:
+        raise SetupError("The export destination already exists. Choose a new file.") from None
+    except OSError:
+        raise SetupError("Could not create the local export. Check the destination directory.") from None
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+    print("Exported {} domains to a private file.".format(len(domains)))
+
+
+def import_entries(source):
+    try:
+        with os.fdopen(os.open(source, os.O_RDONLY | os.O_NONBLOCK), encoding="utf-8-sig") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise SetupError("Choose a regular local text file for import.")
+            return parse_domains("\n".join(line.partition("#")[0] for line in stream))
+    except (OSError, ValueError):
+        raise SetupError("Could not import this file. Use UTF-8 text containing valid domain names.") from None
+
+
+def edit(bundle, config, action=None, *, dry_run=False, source=None):
+    if dry_run or source is not None:
+        guard_pending(config)
+    else:
+        recover(config)
     selection = domain_files.load_selection(bundle, config)
     action = ask_action() if action is None else action
     if not action:
@@ -161,8 +244,8 @@ def edit(bundle, config, action=None):
         return
     if action not in ("add", "remove"):
         raise SetupError("Choose add or remove.")
-    entries = ask_domains(action)
-    if not entries:
+    entries = import_entries(source) if source is not None else ask_domains(action)
+    if not entries and source is None:
         print("Edit cancelled.")
         return
     current = list(selection.domains)
@@ -175,6 +258,17 @@ def edit(bundle, config, action=None):
     if not delta:
         print("No change. {} domains configured.".format(len(current)))
         return
+
+    if dry_run or source is not None:
+        guard_pending(config)
+        if any(contents(config / name) != selection.originals.get(name) for name in FILES):
+            raise SetupError("The domain selection changed while preparing the preview. Retry the command.")
+        print("Would {} {}. {} domains after the change.".format(action, delta, len(updated)))
+        if dry_run:
+            return
+        if input("Apply this import? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("Import cancelled.")
+            return
 
     runtime = domain_runtime.Runtime(config)
     runtime.check()
@@ -211,12 +305,21 @@ if __name__ == "__main__":
     config = Path.home() / ".config" / "spoofdpi"
     args = sys.argv[1:]
     try:
+        bundle = Path(__file__).resolve().parents[1]
         if args == ["--recover"]:
             recover(config)
+        elif args == ["check"]:
+            check(bundle, config)
+        elif len(args) == 2 and args[0] == "export":
+            export_domains(bundle, config, Path(args[1]))
+        elif len(args) == 2 and args[0] == "import":
+            edit(bundle, config, "add", source=Path(args[1]))
+        elif args in (["--dry-run"], ["--dry-run", "add"], ["--dry-run", "remove"]):
+            edit(bundle, config, args[1] if len(args) == 2 else None, dry_run=True)
         elif not args or args in (["add"], ["remove"]):
-            edit(Path(__file__).resolve().parents[1], config, args[0] if args else None)
+            edit(bundle, config, args[0] if args else None)
         else:
-            raise SetupError("Usage: domains.sh [add|remove]. Enter domains only at the hidden prompt.")
+            raise SetupError("Unknown operation. Use domains.sh --help for the supported commands.")
     except SetupError as error:
         sys.exit(str(error))
     except (KeyboardInterrupt, EOFError):

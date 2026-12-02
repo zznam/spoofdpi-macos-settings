@@ -1,10 +1,12 @@
 #!/bin/bash
 # Run from a release ZIP or directly from a pipe. No domain belongs on the command line.
 set -eu
-if [[ $# != 0 ]]; then
-  printf 'Run route.sh without arguments and enter the hostname at the hidden prompt.\n' >&2
-  exit 2
-fi
+for option in "$@"; do
+  case "$option" in
+    --explain|--repeat) ;;
+    *) printf 'Usage: route.sh [--explain] [--repeat]. Enter hostnames at the hidden prompt.\n' >&2; exit 2 ;;
+  esac
+done
 if [[ "$(/usr/bin/uname -s)" != Darwin ]]; then
   printf 'This route check requires macOS.\n' >&2
   exit 1
@@ -19,7 +21,7 @@ else
   printf 'Install Python 3 through the macOS developer tools or Homebrew to use this check.\n' >&2
   exit 1
 fi
-exec "$python" -I -B - <<'PY'
+exec "$python" -I -B - "$@" <<'PY'
 import getpass
 import ipaddress
 import json
@@ -145,60 +147,59 @@ def manual_bypass(settings, host):
 
 
 def configured_route(settings, scheme, host, pac_decision):
-    if (settings is None or settings.get("__SUPPLEMENTAL__") or settings.get("ProxyAutoDiscoveryEnable")
-            or settings.get("ProxyAutoConfigJavaScript")):
-        return "unknown"
+    if settings.get("__SUPPLEMENTAL__") or settings.get("ProxyAutoDiscoveryEnable"):
+        return "unknown", "The active settings use scoped proxy rules or automatic discovery."
+    if settings.get("ProxyAutoConfigJavaScript"):
+        return "unknown", "The system has custom PAC logic."
     if settings.get("ProxyAutoConfigEnable"):
         url = settings.get("ProxyAutoConfigURLString")
         if not isinstance(url, str) or not LOCAL_PAC.fullmatch(url):
-            return "unknown"
-        return pac_decision()
+            return "unknown", "The system selected a different PAC configuration."
+        result = pac_decision()
+        if result == "proxy-fallback":
+            return result, "The hostname matches a domain or subdomain covered by the local PAC."
+        if result == "direct":
+            return result, "The hostname falls outside the local PAC selection."
+        return result, "The local PAC could not be read or recognized."
     prefix = scheme.upper()
     manual = settings.get(prefix + "Enable")
     socks = settings.get("SOCKSEnable")
     if not manual and not socks:
-        return "direct"
+        return "direct", "No proxy is enabled for this protocol."
     bypass = manual_bypass(settings, host)
     if bypass is None:
-        return "unknown"
+        return "unknown", "The manual proxy has a bypass rule the checker cannot interpret."
     if bypass:
-        return "direct"
+        return "direct", "A manual proxy bypass applies to this hostname."
     if not manual:
-        return "other" if settings.get("SOCKSProxy") else "unknown"
+        if settings.get("SOCKSProxy"):
+            return "other", "The system selected a SOCKS proxy."
+        return "unknown", "The SOCKS proxy settings are incomplete."
     server = settings.get(prefix + "Proxy")
     if not isinstance(server, str) or not server:
-        return "unknown"
+        return "unknown", "The manual proxy settings are incomplete."
     if server.lower() in ("localhost", "127.0.0.1") and str(settings.get(prefix + "Port")) == "8080":
-        return "proxy"
-    return "other"
+        return "proxy", "The manual proxy points to the local SpoofDPI endpoint."
+    return "other", "The manual settings point to another proxy."
 
 
-def main():
-    settings = read_settings()
-    if settings is None:
-        print("Could not read the current macOS proxy settings.", file=sys.stderr)
-        return 1
+def ask_host(repeat):
+    prompt = "Domain to check (hidden, Return to {}): ".format("finish" if repeat else "cancel")
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
         while True:
-            try:
-                value = getpass.getpass("Domain to check (hidden, Return to cancel): ")
-            except (getpass.GetPassWarning, OSError):
-                print("Run this check in a foreground Terminal with hidden input available.", file=sys.stderr)
-                return 1
-            except (EOFError, KeyboardInterrupt):
-                print("Check cancelled.", file=sys.stderr)
-                return 0
+            value = getpass.getpass(prompt)
             if not value.strip():
-                print("Check cancelled.")
-                return 0
+                return None
             try:
-                host = normalize_host(value)
-                break
+                return normalize_host(value)
             except ValueError:
                 print("Enter a hostname without a URL, path, port, IP address, or wildcard.", file=sys.stderr)
 
+
+def report_query(settings, host, explain):
     cached = None
+
     def decision():
         nonlocal cached
         if cached is None:
@@ -207,14 +208,46 @@ def main():
 
     https = configured_route(settings, "https", host, decision)
     http = configured_route(settings, "http", host, decision)
-    if https == http:
-        print("Configured route: " + RESULT[https])
+    if https == http or (not explain and https[0] == http[0]):
+        rows = [("Configured route", https)]
     else:
-        print("HTTPS: " + RESULT[https])
-        print("HTTP: " + RESULT[http])
-    return 1 if "unknown" in (https, http) else 0
+        rows = [("HTTPS", https), ("HTTP", http)]
+    for label, (result, reason) in rows:
+        print(label + ": " + RESULT[result] + (" " + reason if explain else ""))
+    return https[0] != "unknown" and http[0] != "unknown"
+
+
+def main(args=()):
+    repeat = "--repeat" in args
+    explain = "--explain" in args
+    if not repeat:
+        settings = read_settings()
+        if settings is None:
+            print("Could not read the current macOS proxy settings.", file=sys.stderr)
+            return 1
+    status = 0
+    while True:
+        try:
+            host = ask_host(repeat)
+        except (getpass.GetPassWarning, OSError):
+            print("Run this check in a foreground Terminal with hidden input available.", file=sys.stderr)
+            return 1
+        except (EOFError, KeyboardInterrupt):
+            host = None
+        if host is None:
+            print("Session finished." if repeat else "Check cancelled.")
+            return status
+        if repeat:
+            settings = read_settings()
+        if settings is None:
+            print("Could not read the current macOS proxy settings.", file=sys.stderr)
+            status = 1
+        elif not report_query(settings, host, explain):
+            status = 1
+        if not repeat:
+            return status
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
 PY

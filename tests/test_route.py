@@ -27,7 +27,7 @@ class RouteCheckTests(unittest.TestCase):
                                                                   '[\n  "chosen.invalid",\n]')
         self.pac.write_text(self.body)
 
-    def check(self, settings, answers, expected=0):
+    def check(self, settings, answers, expected=0, args=()):
         out = StringIO()
         before = self.pac.read_bytes() if self.pac.exists() else None
         with patch.object(route, "read_settings", return_value=settings), \
@@ -37,7 +37,7 @@ class RouteCheckTests(unittest.TestCase):
                 patch("socket.socket", side_effect=AssertionError("Unexpected socket")), \
                 patch.object(route.subprocess, "run", side_effect=AssertionError("Unexpected command")), \
                 redirect_stdout(out), redirect_stderr(out):
-            self.assertEqual(route.main(), expected)
+            self.assertEqual(route.main(args), expected)
         self.assertEqual(before, self.pac.read_bytes() if self.pac.exists() else None)
         self.assertNotIn(SELECTED, out.getvalue().lower())
         self.assertNotIn("never-print.invalid", out.getvalue().lower())
@@ -88,6 +88,62 @@ class RouteCheckTests(unittest.TestCase):
         self.assertIn("SpoofDPI first", output)
         self.assertNotIn("BÜCHER", output)
         self.assertNotIn("xn--", output)
+
+    def test_explain_distinguishes_private_pac_decisions_and_manual_routes(self):
+        cases = [
+            (LOCAL, SELECTED, "matches a domain or subdomain"),
+            (LOCAL, "never-print.invalid", "outside the local PAC selection"),
+            ({}, SELECTED, "No proxy is enabled"),
+            ({"HTTPEnable": 1, "HTTPProxy": "never-print.invalid", "HTTPPort": 80},
+             SELECTED, "manual settings point to another proxy"),
+            ({"ProxyAutoDiscoveryEnable": 1}, SELECTED, "automatic discovery"),
+        ]
+        for settings, name, reason in cases:
+            with self.subTest(reason=reason):
+                self.assertIn(reason, self.check(settings, [name],
+                              expected=int("ProxyAutoDiscoveryEnable" in settings), args=("--explain",)))
+        manual = {"HTTPEnable": 1, "HTTPProxy": "127.0.0.1", "HTTPPort": 8080,
+                  "ExceptionsList": [SELECTED]}
+        output = self.check(manual, [SELECTED], args=("--explain",))
+        self.assertIn("HTTPS: Direct. No proxy", output)
+        self.assertIn("HTTP: Direct. A manual proxy bypass", output)
+        self.assertEqual(self.check(manual, [SELECTED]), "Configured route: Direct.\n")
+
+    def test_repeat_reloads_settings_and_pac_for_each_valid_query(self):
+        answers = iter(("https://never-print.invalid/", SELECTED, SELECTED, SELECTED, ""))
+        settings = iter((LOCAL, LOCAL, {}))
+        calls = 0
+
+        def read():
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                self.pac.write_text(self.body.replace(SELECTED, "different.invalid"))
+            return next(settings)
+
+        out = StringIO()
+        with patch.object(route, "read_settings", side_effect=read), \
+                patch.object(route.getpass, "getpass", side_effect=answers), \
+                patch.object(route.Path, "home", return_value=self.home), \
+                patch("socket.socket", side_effect=AssertionError("Unexpected socket")), \
+                patch.object(route.subprocess, "run", side_effect=AssertionError("Unexpected command")), \
+                redirect_stdout(out), redirect_stderr(out):
+            self.assertEqual(route.main(("--repeat", "--explain")), 0)
+        self.assertEqual(calls, 3)
+        self.assertIn("Enter a hostname", out.getvalue())
+        self.assertIn("SpoofDPI first", out.getvalue())
+        self.assertIn("outside the local PAC selection", out.getvalue())
+        self.assertIn("No proxy is enabled", out.getvalue())
+        self.assertIn("Session finished.", out.getvalue())
+        for private_value in (SELECTED, "different.invalid", "never-print.invalid"):
+            self.assertNotIn(private_value, out.getvalue())
+
+    def test_repeat_eof_and_unknown_results_preserve_exit_status(self):
+        self.assertIn("Session finished.", self.check({}, [EOFError()], args=("--repeat",)))
+        out = self.check({"ProxyAutoDiscoveryEnable": 1}, [SELECTED, SELECTED, EOFError()],
+                         expected=1, args=("--repeat", "--explain"))
+        self.assertEqual(out.count("Unknown from the available local settings"), 2)
+        self.assertIn("Session finished.", out)
 
 
 if __name__ == "__main__":

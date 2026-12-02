@@ -1,0 +1,40 @@
+name: macOS checks
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check shell entry points
+        run: |
+          for script in *.sh; do /bin/bash -n "$script"; done
+      - name: Run tests with the system Python
+        run: /usr/bin/python3 -B -m unittest discover -s tests -v
+      - name: Build and verify the release ZIP
+        run: |
+          /usr/bin/python3 -B scripts/package_release.py "$RUNNER_TEMP/dist"
+          cd "$RUNNER_TEMP/dist"
+          /usr/bin/shasum -a 256 -c SHA256SUMS
+          /usr/bin/unzip -tq spoofdpi-macos-settings.zip
+      - name: Verify the tagged checksum
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: cmp release/SHA256SUMS "$RUNNER_TEMP/dist/SHA256SUMS"

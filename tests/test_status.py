@@ -1,12 +1,15 @@
 """Run the downloaded status command in an empty directory with simulated macOS reads."""
 
 import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 
@@ -30,6 +33,7 @@ class StatusTests(unittest.TestCase):
         self.tools = self.root / "bin"
         self.tools.mkdir()
         self.reads = {}
+        self.health_ports = None
         mock = self.tools / "read-macos"
         mock.write_text("#!" + sys.executable + " -B\n" + """import json, os, sys
 from pathlib import Path
@@ -43,7 +47,7 @@ print(out, file=sys.stderr if status else sys.stdout)
 sys.exit(status)
 """)
         mock.chmod(0o755)
-        for tool in ("ps", "networksetup", "uname", "launchctl", "xcode-select"):
+        for tool in ("ps", "networksetup", "uname", "launchctl", "xcode-select", "lsof"):
             (self.tools / tool).symlink_to(mock)
         self.reads["uname -s"] = [0, "Darwin"]
         self.reads["xcode-select -p"] = [0, "/mock/developer"]
@@ -83,21 +87,117 @@ sys.exit(status)
         return {p.relative_to(self.root): (p.lstat().st_mode, hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None)
                 for p in self.root.rglob("*")}
 
-    def run_status(self, status=0):
+    def run_status(self, status=0, args=()):
         script = (ROOT / "status.sh").read_text()
-        for command in ("/usr/sbin/networksetup", "/bin/ps", "/usr/bin/uname", "/bin/launchctl", "/usr/bin/xcode-select"):
+        for command in ("/usr/sbin/networksetup", "/bin/ps", "/usr/bin/uname", "/bin/launchctl", "/usr/bin/xcode-select", "/usr/sbin/lsof"):
             script = script.replace(command, str(self.tools / Path(command).name))
         script = script.replace("/usr/bin/python3", sys.executable)
+        if self.health_ports:
+            proxy, pac = self.health_ports
+            script = script.replace("PROXY_PORT = 8080", f"PROXY_PORT = {proxy}")
+            script = script.replace("PAC_PORT = 18081", f"PAC_PORT = {pac}")
         env = dict(os.environ, HOME=str(self.home), TMPDIR=str(self.cwd),
                    PATH=str(self.tools) + ":/usr/bin:/bin", STATUS_TEST_READS=json.dumps(self.reads))
         before = self.snapshot()
-        result = subprocess.run(["/bin/bash"], input=script, text=True, cwd=self.cwd, env=env,
+        result = subprocess.run(["/bin/bash", "-s", "--", *args], input=script, text=True, cwd=self.cwd, env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
         self.assertEqual(before, self.snapshot(), "status must only read files and settings")
         self.assertEqual(status, result.returncode, result.stdout)
         for private_value in (PRIVATE_DOMAIN, "second-selection.invalid", "private-routing.invalid"):
             self.assertNotIn(private_value, result.stdout)
         return result.stdout
+
+    def health_servers(self):
+        self.process("S   spoofdpi")
+        self.write_pac([PRIVATE_DOMAIN])
+        expected = (self.config / "proxy.pac").read_bytes()
+        replies = {path: (200, "application/x-ns-proxy-autoconfig; charset=utf-8", expected)
+                   for path in ("/", "/proxy.pac")}
+
+        class PacHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                code, content_type, body, *declared_length = replies[self.path]
+                self.send_response(code)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(declared_length[0] if declared_length else len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        pac = HTTPServer(("127.0.0.1", 0), PacHandler)
+        thread = threading.Thread(target=pac.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(pac.server_close)
+        self.addCleanup(pac.shutdown)
+        proxy = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(proxy.close)
+        proxy.bind(("127.0.0.1", 0))
+        proxy.listen(8)
+        port = proxy.getsockname()[1]
+        self.health_ports = (port, pac.server_port)
+        key = f"lsof -nP -a -i4TCP:{port} -sTCP:LISTEN -Fpcn"
+        self.reads[key] = [0, f"p42\ncspoofdpi\nf4\nn127.0.0.1:{port}"]
+        return replies, key, proxy
+
+    def test_json_reports_known_values_and_partial_status(self):
+        self.process("S   spoofdpi")
+        self.services("Wi-Fi", "Ethernet")
+        self.pac("Wi-Fi", True, LOCAL_PAC)
+        self.reads["networksetup -getwebproxy Ethernet"] = [1, OTHER_PAC]
+        self.write_pac([PRIVATE_DOMAIN])
+        (self.config / "domains.txt").write_text("second-selection.invalid")
+        report = json.loads(self.run_status(status=1, args=["--json"]))
+        self.assertEqual(report["schema_version"], 1)
+        self.assertEqual(report["daemon"], "running")
+        self.assertEqual(report["services"], [{"name": "Wi-Fi", "methods": ["PAC"]}])
+        self.assertEqual(report["incomplete_services"], 1)
+        self.assertEqual(report["incomplete"], ["network_services"])
+        self.assertEqual(report["domains"], {"source": "pac", "configured": 1, "saved": 1,
+                                              "saved_state": "present", "matches_saved": False})
+        self.assertIsNone(report["health"])
+
+    def test_health_verifies_both_pac_contents_and_listener_owner(self):
+        replies, key, listener = self.health_servers()
+        report = json.loads(self.run_status(args=["--json", "--health"]))
+        self.assertEqual(report["health"], {"state": "healthy", "proxy_listener": "ok",
+                                            "pac": {"/proxy.pac": "ok", "/": "ok"}})
+        self.assertIn("Health: healthy", self.run_status(args=["--health"]))
+        self.reads[key][1] = self.reads[key][1].replace("cspoofdpi", "cother")
+        replies["/proxy.pac"] = (200, "text/html", OTHER_PAC.encode())
+        replies["/"] = (200, "application/x-ns-proxy-autoconfig", PRIVATE_DOMAIN.encode())
+        report = json.loads(self.run_status(status=1, args=["--health", "--json"]))
+        self.assertEqual(report["health"], {"state": "degraded", "proxy_listener": "other_process",
+                                            "pac": {"/proxy.pac": "wrong_mime", "/": "content_mismatch"}})
+        listener.close()
+        self.process("S  finder")
+        (self.config / "proxy.pac").unlink()
+        report = json.loads(self.run_status(status=1, args=["--health", "--json"]))
+        self.assertEqual(report["health"]["state"], "stopped")
+        self.assertEqual(report["health"]["proxy_listener"], "unreachable")
+        self.assertEqual(report["health"]["pac"]["/"], "local_file_unavailable")
+
+    def test_json_distinguishes_missing_data_from_zero(self):
+        self.reads["networksetup -listallnetworkservices"] = [1, OTHER_PAC]
+        self.config.mkdir(parents=True)
+        (self.config / "domains.txt").write_text(PRIVATE_DOMAIN)
+        (self.config / "proxy.pac").write_text(PRIVATE_DOMAIN)
+        report = json.loads(self.run_status(status=1, args=["--json"]))
+        self.assertIsNone(report["domains"]["configured"])
+        self.assertEqual(report["domains"]["saved"], 1)
+        self.assertIsNone(report["incomplete_services"])
+        self.assertEqual(report["incomplete"], ["network_services", "configured_domains"])
+
+    def test_health_rejects_short_transfers_and_wildcard_binds(self):
+        replies, key, listener = self.health_servers()
+        self.reads[key][1] = self.reads[key][1].replace("n127.0.0.1:", "n*:")
+        code, mime, body = replies["/"]
+        replies["/"] = (code, mime, body, len(body) + 1)
+        report = json.loads(self.run_status(status=1, args=["--json", "--health"]))
+        self.assertEqual(report["health"], {"state": "degraded", "proxy_listener": "non_loopback_bind",
+                                            "pac": {"/proxy.pac": "ok", "/": "content_mismatch"}})
 
     def test_running_service_routes_and_domain_count(self):
         self.process("S    spoofdpi\nR    other")
